@@ -1,7 +1,7 @@
 {
   "configVersion": "v3",
   "app": {
-    "appId": 1099458,
+    "appId": 1134434,
     "appName": "RallyPal",
     "appType": "app",
     "version": {
@@ -15,6 +15,7 @@
   "permissions": [
     "data:os.device.info",
     "data:user.hd.heart_rate",
+    "data:user.info",
     "device:os.bg_service",
     "device:os.local_storage"
   ],
@@ -34,7 +35,8 @@
             "page/match",
             "page/summary",
             "page/history",
-            "page/settings"
+            "page/settings",
+            "page/unlock"
           ]
         },
         "app-widget": {
@@ -96,6 +98,36 @@
       "appName": "RallyPal"
     },
     "pt-PT": {
+      "appName": "RallyPal"
+    },
+    "nl-NL": {
+      "appName": "RallyPal"
+    },
+    "pl-PL": {
+      "appName": "RallyPal"
+    },
+    "cs-CZ": {
+      "appName": "RallyPal"
+    },
+    "uk-UA": {
+      "appName": "RallyPal"
+    },
+    "ru-RU": {
+      "appName": "RallyPal"
+    },
+    "sv-SE": {
+      "appName": "RallyPal"
+    },
+    "nb-NO": {
+      "appName": "RallyPal"
+    },
+    "da-DK": {
+      "appName": "RallyPal"
+    },
+    "fi-FI": {
+      "appName": "RallyPal"
+    },
+    "ja-JP": {
       "appName": "RallyPal"
     }
   },

@@ -1,8 +1,8 @@
 #!/bin/bash
 # What has to pass before a change is done. Claude, CI and people run the same script.
 #
-#   bash scripts/check.sh          tests, and the trial service and translations once they are on this branch (seconds)
-#   bash scripts/check.sh --full   also draws every screen (7 watch sizes, every language) and fails on cut or
+#   bash scripts/check.sh          tests (translations too), trial service (seconds)
+#   bash scripts/check.sh --full   also draws every screen (7 watch sizes, 17 languages) and fails on cut or
 #                                  overlapping text (minutes; Ubuntu, for the fonts)
 #   bash scripts/check.sh --setup  only installs what the checks and the simulator need
 #
@@ -61,9 +61,8 @@ check() {
 setup || exit 1
 
 check "tests" npm test
-[ -f shared/licence.js ] && check "payments on (KPAY_TEST = false)" grep -q "^export const KPAY_TEST = false" shared/licence.js
-[ -f .dev/tools/trial-server/test.js ] && check "trial service" node .dev/tools/trial-server/test.js
-[ -f .dev/tools/i18n/build.mjs ] && check "translations" node .dev/tools/i18n/build.mjs --check
+check "payments on (KPAY_TEST = false)" grep -q "^export const KPAY_TEST = false" shared/licence.js
+check "trial service" node .dev/tools/trial-server/test.js
 
 if [ "$1" = --full ]; then
   setup_screens || exit 1

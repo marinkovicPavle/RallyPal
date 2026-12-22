@@ -3,26 +3,31 @@
 // serves first (drawing 3), in doubles also who of your team, and starts the match.
 // A match being played always comes first. NEW MATCH on the shortcut card opens this page with { go: 1 },
 // REMATCH on the summary with { rematch: setup id }: both go straight to "Who serves first?".
+// In the free trial a line under the name says how many free matches are left, and the setups play the
+// official rules without names (shared/licence.js); after the trial UNLOCK takes NEW MATCH's place.
 
 import { BasePage } from '@zeppos/zml/base-page'
 import {
-  ROUND, KEYS, C, W, K, MX, px, sy, around, at, text, rect, outline, img, cover, marker, markerSize, limeButton, iconButton, textWidth,
+  ROUND, KEYS, C, W, K, MX, px, sy, around, at, text, rect, outline, img, cover, marker, markerSize, limeButton, pillButton, iconButton, textWidth,
   fitSize, chord, CARET
 } from '../utils/ui'
-import { screen, heading, question, toast } from '../utils/widgets'
+import { screen, heading, question, toast, choice } from '../utils/widgets'
 import { createNav, goPage, quit, parseParams } from '../utils/nav'
-import { settingsValues, loadHistory, loadMeta, saveMeta, loadActive, saveActive } from '../utils/data'
+import { settingsValues, saveSetting, loadHistory, loadMeta, saveMeta, loadActive, saveActive } from '../utils/data'
 import { askBgPermission, startMonitor } from '../utils/bg'
 import { syncWithPhone } from '../utils/sync'
-import { newMatch } from '../shared/match'
+import { trial } from '../utils/licence'
+import { newMatch, fromRows, cleanFrom } from '../shared/match'
 import { findSetup } from '../shared/schema'
-import { setupTitle, fittedTitle, setupExtra, matchNames, teamName, partnerName } from '../shared/setups'
+import { modelOf, SPORTS, DOUBLES } from '../shared/rules'
+import { setupTitle, fittedTitle, setupExtra, matchNames, teamName, partnerName, sportName } from '../shared/setups'
 import { lastLine } from '../shared/card'
+import { playable, trialLine } from '../shared/licence'
 import { t } from '../shared/i18n'
 
 Page(
   BasePage({
-    state: { nav: null, setupId: null, starting: false, params: {} },
+    state: { nav: null, setupId: null, starting: false, params: {}, from: null },
 
     onInit(params) {
       this.state.params = parseParams(params)
@@ -37,12 +42,17 @@ Page(
       const v = settingsValues()
       const meta = loadMeta()
       st.setupId = findSetup(v, st.params.rematch || meta.lastSetup).id
+      // after the free trial NEW MATCH on the card and REMATCH open the unlock screen
+      if ((st.params.go || st.params.rematch) && trial().locked) return goPage('unlock')
       nav.show((n) => this.home(n))
       if (st.params.go || st.params.rematch) nav.push((n) => this.whoServes(n))
+      // setup in 3 steps (ROAST-v2 item 9): a new install, or from Settings; an update with matches skips it
+      if (st.params.setup || (!meta.onboarded && !loadHistory().length)) nav.push((n) => this.obSport(n))
+      else if (!meta.onboarded) saveMeta({ onboarded: Date.now() })
       syncWithPhone(this, { restore: true }).then((res) => {
         // the answer can come after this page was left; it must not draw over the next one
         if (!res.ok || st.starting || st.gone) return
-        if ((res.restored || res.settingsChanged || res.historyChanged) && nav.depth() === 1) {
+        if ((res.restored || res.settingsChanged || res.historyChanged || res.trialChanged) && nav.depth() === 1) {
           st.setupId = findSetup(settingsValues(), st.setupId).id
           nav.show((n) => this.home(n))
         }
@@ -54,8 +64,19 @@ Page(
       if (this.state.nav) this.state.nav.destroy()
     },
 
+    // the chosen setup as it plays: in the trial with the official rules and no names
     setup() {
-      return findSetup(settingsValues(), this.state.setupId)
+      return playable(findSetup(settingsValues(), this.state.setupId), trial())
+    },
+
+    // the settings, without the wearer's name in the trial (names are the full version)
+    values() {
+      const v = settingsValues()
+      return trial().licensed ? v : { ...v, myName: '' }
+    },
+
+    unlock() {
+      goPage('unlock')
     },
 
     home(nav) {
@@ -64,17 +85,18 @@ Page(
       const last = loadHistory()[0]
       screen()
       at(MX, R ? 72 : 50, 300, 'RallyPal', R ? 36 : 34, C.lime)
-      // the free matches line of the trial (phase 5) goes at y 110 / 86
+      const tr = trial()
+      if (!tr.licensed) at(MX, R ? 112 : 88, R ? 300 : 340, trialLine(tr), R ? 19 : 18, tr.locked ? C.red : C.lgray, 'mm', { min: 14 })
       this.chip(R ? 169 : 142, setup, () => nav.push((n) => this.setupList(n)))
       if (last) {
         let line = lastLine(last)
         if (last.names && last.names.opponent) line += ' · ' + last.names.opponent
         at(MX, R ? 228 : 200, R ? 380 : 350, line, R ? 19 : 17, C.gray, 'mm', { min: 14 })
       }
-      const go = () => nav.push((n) => this.whoServes(n))
+      const go = tr.locked ? () => this.unlock() : () => nav.push((n) => this.whoServes(n))
       const history = () => goPage('history')
       const settings = () => goPage('settings')
-      limeButton(around(MX, R ? 296 : 266, R ? 270 : 260, R ? 70 : 66), t('home.newMatch'), R ? 30 : 28, go)
+      limeButton(around(MX, R ? 296 : 266, R ? 270 : 260, R ? 70 : 66), tr.locked ? t('home.unlock') : t('home.newMatch'), R ? 30 : 28, go)
       const iy = R ? 384 : 356
       iconButton(around(MX - 44, iy, 64, 64), 'history', history, C.purple)
       iconButton(around(MX + 44, iy, 64, 64), 'settings', settings)
@@ -120,7 +142,8 @@ Page(
     setupList(nav) {
       const R = ROUND
       const v = settingsValues()
-      const list = v.setups
+      const tr = trial()
+      const list = v.setups.map((s) => playable(s, tr))
       screen()
       heading(t('setups.title'), C.white, R ? 62 : 30, 26)
       let y = R ? 114 : 82
@@ -171,15 +194,16 @@ Page(
 
     whoServes(nav) {
       const setup = this.setup()
-      const v = settingsValues()
-      const names = matchNames(setup, v)
+      const names = matchNames(setup, this.values())
       const pick = (first) => {
         if (setup.doubles) nav.push((n) => this.whoOfUs(n, first))
         else this.begin({ first, mine: 0 })
       }
+      const from = this.from()
       return question(
         {
-          top: this.topLine(setup),
+          top: from ? t('from.line', { score: this.fromText(from) }) : this.topLine(setup),
+          extra: { label: from ? t('from.change') : t('from.button'), onTap: () => nav.push((n) => this.fromScore(n)) },
           question: t('serve.first'),
           options: [
             { label: teamName(1, names, setup.doubles), onPick: () => pick(1) },
@@ -194,7 +218,7 @@ Page(
     // doubles: who of your team serves your team's first serve
     whoOfUs(nav, first) {
       const setup = this.setup()
-      const names = matchNames(setup, settingsValues())
+      const names = matchNames(setup, this.values())
       return question(
         {
           top: this.topLine(setup),
@@ -209,14 +233,154 @@ Page(
       )
     },
 
+    // ---- setup in 3 steps: the sport, singles or doubles, points by tap or keys only; each can be skipped
+
+    obDone(nav) {
+      saveMeta({ onboarded: Date.now() })
+      nav.root()
+    },
+
+    obSport(nav) {
+      const st = this.state
+      const list = settingsValues().setups
+      const options = SPORTS.map((sp) => [sp, sportName(sp)]).concat([['skip', t('ob.skip')]])
+      return choice({
+        title: `${t('ob.step', { n: 1 })} · ${t('ob.sport')}`.toUpperCase(),
+        current: this.setup().sport,
+        options,
+        onPick: (sp) => {
+          if (sp !== 'skip') {
+            const s = list.filter((x) => x.sport === sp)[0]
+            if (s) {
+              st.setupId = s.id
+              saveMeta({ lastSetup: s.id })
+            }
+          }
+          if (DOUBLES[this.setup().sport].length > 1) nav.push((n) => this.obPlayers(n))
+          else this.obAfterPlayers(nav)
+        }
+      })
+    },
+
+    obPlayers(nav) {
+      const st = this.state
+      const setup = this.setup()
+      const set = (doubles) => {
+        const list = settingsValues().setups.map((x) => (x.id === st.setupId ? { ...x, doubles } : x))
+        saveSetting('setups', list)
+        this.obAfterPlayers(nav)
+      }
+      return question(
+        {
+          top: `${t('ob.step', { n: 2 })} · ${sportName(setup.sport)}`,
+          question: t('ob.players'),
+          options: [
+            { label: t('setup.singles'), chosen: !setup.doubles, onPick: () => set(false) },
+            { label: t('setup.doubles'), chosen: !!setup.doubles, onPick: () => set(true) }
+          ],
+          extra: { label: t('ob.skip'), onTap: () => this.obAfterPlayers(nav) },
+          back: () => nav.back()
+        },
+        nav
+      )
+    },
+
+    // a watch with one key scores by tap: no third step
+    obAfterPlayers(nav) {
+      if (KEYS >= 2) nav.push((n) => this.obPoints(n))
+      else this.obDone(nav)
+    },
+
+    obPoints(nav) {
+      const tap = settingsValues().tapPoints !== false
+      const set = (on) => {
+        saveSetting('tapPoints', on)
+        this.obDone(nav)
+      }
+      return question(
+        {
+          top: t('ob.step', { n: 3 }),
+          question: t('ob.points'),
+          options: [
+            { label: t('ob.tap'), chosen: tap, onPick: () => set(true) },
+            { label: t('opt.tapPoints.off'), chosen: !tap, onPick: () => set(false) }
+          ],
+          extra: { label: t('ob.skip'), onTap: () => this.obDone(nav) },
+          back: () => nav.back()
+        },
+        nav
+      )
+    },
+
+    // the score the next match is picked up at (ROAST item 18), checked against the chosen setup
+    from() {
+      const st = this.state
+      if (!st.from) return null
+      return cleanFrom(newMatch(this.setup(), { first: 0 }, 0), st.from)
+    },
+
+    // "1–0 · 3–2": sets and games, games and points, or the points of a round
+    fromText(f) {
+      return ['sets', 'games', 'points'].filter((k) => f[k]).map((k) => `${f[k][0]}–${f[k][1]}`).join(' · ')
+    },
+
+    // START FROM: a row for each part of the score with − and + for you and the opponent, and OK
+    fromScore(nav) {
+      const st = this.state
+      const R = ROUND
+      const setup = this.setup()
+      const m = newMatch(setup, { first: 0 }, 0)
+      const rows = fromRows(setup.sport, setup.rules)
+      const draft = nav.local()
+      if (!draft.v) {
+        draft.v = {}
+        rows.forEach(([k]) => (draft.v[k] = (st.from && st.from[k] ? st.from[k] : [0, 0]).slice()))
+      }
+      const names = matchNames(setup, this.values())
+      screen()
+      heading(t('from.title'), C.white, R ? 58 : 30, 26)
+      const cx = R ? [150, 330] : [105, 285]
+      let y = R ? (rows.length > 1 ? 112 : 160) : rows.length > 1 ? 74 : 130
+      rows.forEach(([k, max]) => {
+        at(MX, y, 300, t('from.' + k), 18, C.gray)
+        ;[0, 1].forEach((team) => {
+          at(cx[team], y + 28, 170, teamName(team, names, setup.doubles), 16, team === 0 ? C.lime : C.white, 'mm', { min: 12 })
+          const cy = y + 66
+          const step = (d) => () => {
+            const next = JSON.parse(JSON.stringify(draft.v))
+            next[k][team] = Math.max(0, Math.min(max, next[k][team] + d))
+            // a set or game that would already be over doesn't count as a start
+            const zero = Object.keys(next).every((x) => !next[x][0] && !next[x][1])
+            if (!zero && !cleanFrom(m, next)) return
+            draft.v = next
+            nav.redraw()
+          }
+          pillButton(around(cx[team] - 56, cy, 48, 46), '−', 28, step(-1))
+          at(cx[team], cy, 56, String(draft.v[k][team]), 30, C.white)
+          pillButton(around(cx[team] + 56, cy, 48, 46), '+', 28, step(1))
+        })
+        y += R ? 124 : 118
+      })
+      const ok = () => {
+        st.from = cleanFrom(m, draft.v)
+        nav.back()
+      }
+      limeButton(around(MX, R ? 404 : 392, 170, 54), t('ok'), 24, ok)
+      return { keys: { primary: ok }, hints: { primary: [C.lime] } }
+    },
+
     begin(choice) {
       const st = this.state
       if (st.starting) return
+      if (trial().locked) return this.unlock()
       st.starting = true
-      const v = settingsValues()
+      const v = this.values()
       const setup = this.setup()
       const now = Date.now()
-      const m = newMatch(setup, choice, now)
+      const m = newMatch(setup, { ...choice, from: this.from() }, now)
+      st.from = null
+      // serve statistics (full version, tennis and padel)
+      if (v.serveStats && trial().licensed && modelOf(setup.sport, setup.rules) === 'tennis') m.serveStats = true
       m.title = setupTitle(setup)
       m.names = matchNames(setup, v)
       saveActive(m)

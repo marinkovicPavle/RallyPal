@@ -10,6 +10,7 @@ import {
 } from './ui'
 import { hasRole } from './keys'
 import { t } from '../shared/i18n'
+import { ZONE_COLORS, zonePercents } from '../shared/insights'
 
 const L = ROUND
   ? { titleY: 58, top: 110, w: 348, rowH: 56, gap: 8, tail: 150 }
@@ -193,6 +194,13 @@ export function question(opts, nav) {
     const h = R ? 64 : 72
     opts.options.forEach((o, i) => draw(o, i, around(MX, ys[i], R ? 320 : 330, h), 28, h))
   }
+  // a small extra pill under the options ("From a score")
+  if (opts.extra) {
+    const ey = n === 2 ? (R ? 424 : 404) : R ? 420 : 392
+    // as wide as its words, up to what the round edge leaves (the text gets smaller after that)
+    const ew = Math.min(R ? chord(ey - 21, 42, 24) : 300, Math.ceil(textWidth(opts.extra.label, px(18)) / (W / (R ? 480 : 390))) + 44)
+    pillButton(around(MX, ey, ew, 42), opts.extra.label, 18, opts.extra.onTap, C.lgray)
+  }
   if (cursor) {
     const move = (d) => () => {
       const sel = Math.max(0, Math.min(n - 1, loc.sel + d))
@@ -243,3 +251,32 @@ export function keyGuide(onOk) {
   return { keys: { back: ok }, hints: {} }
 }
 
+
+// Heart rate zones as one bar of five colors, and with labels the percent of each under it. Returns the
+// design y under it.
+export function zonesBar(y, sec, width, labels) {
+  const bw = width || (ROUND ? 320 : 340)
+  const total = sec.reduce((a, b) => a + b, 0)
+  if (!total) return y
+  const x0 = CX - px(bw / 2)
+  const full = px(bw)
+  let sum = 0
+  let left = 0
+  const last = sec.reduce((k, s, i) => (s > 0 ? i : k), -1)
+  sec.forEach((s, i) => {
+    if (!s) return
+    sum += s
+    const right = Math.round((full * sum) / total)
+    const w = right - left - (i === last ? 0 : px(6))
+    if (w > 0) rect({ x: x0 + left, y: sy(y), w, h: px(labels ? 14 : 8) }, ZONE_COLORS[i], 3)
+    left = right
+  })
+  if (!labels) return y + 8
+  y += 20
+  const pct = zonePercents(sec)
+  const cw = bw / 5
+  pct.forEach((p, i) => {
+    text({ x: x0 + px(i * cw), y: sy(y), w: px(cw), h: px(24) }, `${t('zone.n', { n: i + 1 })} ${p}%`, 15, sec[i] ? ZONE_COLORS[i] : C.dim, { min: 11 })
+  })
+  return y + 26
+}

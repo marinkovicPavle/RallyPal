@@ -1,6 +1,6 @@
 # RallyPal
 
-Zepp OS app (watch and phone page) that keeps score in six racket sports. The app is the root of this repo; where each part is in `README.md`, the state and log in `docs/STATUS.md`, every decision in `docs/dogovor.md`. This repo is public.
+Zepp OS app (watch and phone page) that keeps score in six racket sports, appId 1134434. The app is the root of this repo; where each part is in `README.md`, the state and log in `docs/STATUS.md`, every decision in `docs/dogovor.md`. This repo is public.
 
 ## Checks
 
@@ -11,10 +11,10 @@ Zepp OS app (watch and phone page) that keeps score in six racket sports. The ap
 
 ## What the code doesn't show
 
-- The store version (1.0.0: 17 languages, free matches, payment) is on `claude/rallypal-release` until that branch is merged. If `shared/licence.js` is missing here, start from that branch.
 - The Cloudflare worker `rallypal-trial` is live and every installed copy asks it about the free matches, so a deploy reaches all users at once. Deploy only when Pavle asks.
 - `KPAY_TEST` in `shared/licence.js` has to be false outside a purchase test, because true unlocks the app without a payment. `check.sh` fails while it is true.
-- zeus packs every file outside dot folders into the store package, `docs/` and `arhiva/` too, so development files go in `.dev/` and store builds are made from a clean copy (`.dev/tools/build-copy.sh` on the release branch).
+- zeus packs every file outside dot folders into the store package, `docs/` and `arhiva/` too, so development files go in `.dev/` and store builds are made from a clean copy (`.dev/tools/build-copy.sh`).
+- Watch texts are in `shared/lang/` and phone texts in `setting/text.js` and `setting/lang/`. The watch reads its copy from `assets/`, which `node .dev/tools/i18n/build.mjs` writes: run it after a change. Every text needs all 17 languages.
 - Users type their own Strava and Intervals.icu keys on the phone. No key or password belongs in the repo.
 
 ## Working with Pavle
