@@ -35,7 +35,7 @@ Aplikacija za Zepp OS satove (Amazfit) koja vodi rezultat u šest reket sportova
 Na Macu, sa Zepp CLI (`zeus`) i satom u developer modu:
 
 ```
-cd ~/Claude/rallypal && npm install && zeus preview
+cd ~/Claude/Zepp/RallyPal/repo && npm install && zeus preview
 ```
 
 Za store fajl (ZAB):
@@ -47,9 +47,8 @@ cd ~/Claude/rallypal && zeus build
 ## Provere
 
 ```
-npm install
-npm test
-npm run sim
+bash scripts/check.sh          # testovi
+bash scripts/check.sh --full   # i svi ekrani na 7 veličina i svim jezicima (nekoliko minuta, na Linuxu; pušta ga i GitHub za svaki PR)
 ```
 
 `npm test` pušta 70 testova, među njima nekoliko hiljada nasumično odigranih mečeva. `npm run sim` crta ekrane sata na 7 veličina i 7 jezika i javlja preklapanja i odsečen tekst.
