@@ -8,12 +8,16 @@
 import { BasePage } from '@zeppos/zml/base-page'
 import { ROUND, KEYS, C, K, MX, px, sy, around, at, text, img, marker, markerSize, limeButton, pillButton, purpleButton, textWidth, fitSize,
   chord, HEART } from '../utils/ui'
-import { screen } from '../utils/widgets'
+import { screen, toast } from '../utils/widgets'
 import { createNav, goPage, parseParams } from '../utils/nav'
-import { pointBuzz } from '../utils/feedback'
-import { getMatch, deleteMatch, loadOutbox, loadActive, saveActive, saveHr } from '../utils/data'
+import { pointBuzz, preview } from '../utils/feedback'
+import { getMatch, deleteMatch, loadOutbox, loadActive, saveActive, saveHr, loadHistory } from '../utils/data'
+import { newRecords } from '../shared/insights'
+import { recordLabel, recordValue } from '../shared/stats'
 import { startMonitor } from '../utils/bg'
 import { syncWithPhone } from '../utils/sync'
+import { trial, wasCounted } from '../utils/licence'
+import { trialLine } from '../shared/licence'
 import { undo } from '../shared/match'
 import { matchOf } from '../shared/record'
 import { keyRows, resultLine } from '../shared/stats'
@@ -58,7 +62,20 @@ Page(
       if (!st.rec) return goPage('index')
       st.nav = createNav(() => this.done())
       st.nav.show((n) => this.main(n))
-      if (st.params.fresh) pointBuzz('match')
+      if (st.params.fresh) {
+        pointBuzz('match')
+        // in the free trial: how many free matches are left, or that this was the last one (as SaunaPal)
+        const c = wasCounted(st.rec.id)
+        if (c.counted) toast(c.last ? t('trial.lastMatch') : trialLine(trial()))
+        // a record this match beat: a line and a short vibration (full version, as SaunaPal)
+        else if (trial().licensed) {
+          const nr = newRecords(loadHistory(), st.rec)[0]
+          if (nr) {
+            toast(t('rec.new', { what: `${recordLabel(nr.kind)} ${recordValue(nr.kind, nr.value)}` }))
+            setTimeout(() => !st.gone && preview('game'), 1500)
+          }
+        }
+      }
       syncWithPhone(this, { onlyId: st.rec.id })
     },
 
@@ -71,8 +88,10 @@ Page(
       goPage('index')
     },
 
+    // after the last free match the lime button is UNLOCK (as SaunaPal) and opens the unlock screen
     rematch() {
       const rec = this.state.rec
+      if (trial().locked) return goPage('unlock')
       goPage('index', { rematch: rec.setup || rec.sport })
     },
 
@@ -123,7 +142,11 @@ Page(
       const done = () => this.done()
       const rematch = () => this.rematch()
       const canUndo = !!st.params.fresh
-      limeButton(around(rx, D.btnY, rw, D.btnH), t('sum.rematch'), D.btnSize, guard(rematch))
+      // REMATCH, or UNLOCK once the free matches are used up; a longer word makes the button wider to the left
+      const lime = trial().locked ? t('home.unlock') : t('sum.rematch')
+      // as wide as the word needs, up to the edge of the screen (the text gets smaller after that)
+      const lw = Math.min(R ? 164 : 196, Math.max(rw, Math.ceil(textWidth(lime, px(D.btnSize)) / K) + 32))
+      limeButton(around(rx + (rw - lw) / 2, D.btnY, lw, D.btnH), lime, D.btnSize, guard(rematch))
       pillButton(around(dx, D.btnY, dw, D.btnH), t('sum.done'), D.btnSize, guard(done))
       if (canUndo) {
         const label = t('match.undo')

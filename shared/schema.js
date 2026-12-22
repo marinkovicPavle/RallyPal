@@ -26,11 +26,21 @@ export const SETTINGS = [
   { key: 'vibeMatch', group: 'vibration', kind: 'bool', def: true },
   { key: 'serveDisplay', group: 'display', kind: 'enum', def: 'full', options: ['full', 'team'] },
   { key: 'labels', group: 'display', kind: 'bool', def: true },
+  // a label and a vibration when the players change ends (ROAST item 14)
+  { key: 'changeEnds', group: 'display', kind: 'bool', def: true },
+  // false: points only with the keys, a tap on the screen does nothing (ROAST item 15); watches with 2+ keys
+  { key: 'tapPoints', group: 'display', kind: 'bool', def: true },
+  // a countdown of the rest the rules allow between games and sets, and a vibration at its end (ROAST item 16)
+  { key: 'restTimer', group: 'display', kind: 'bool', def: true },
+  // FAULT, ACE and DOUBLE FAULT under the score in tennis and padel, for serve statistics (ROAST item 20)
+  { key: 'serveStats', group: 'display', kind: 'bool', def: false },
   { key: 'screen', group: 'display', kind: 'enum', def: 'wrist', options: ['wrist', 'always'] },
   // auto: the watch's own language (decision 39)
-  { key: 'lang', group: 'display', kind: 'enum', def: 'auto', options: ['auto', 'en', 'sr', 'es', 'it', 'de', 'fr', 'pt'] },
+  { key: 'lang', group: 'display', kind: 'enum', def: 'auto', options: ['auto', 'en', 'sr', 'es', 'it', 'de', 'fr', 'pt', 'nl', 'pl', 'cs', 'uk', 'ru', 'sv', 'nb', 'da', 'fi', 'ja'] },
   // shown instead of YOU; typed on the phone
   { key: 'myName', group: 'names', kind: 'name', def: '' },
+  // heart rate zones are counted from this maximum; 0: 220 minus the age from the Zepp profile (typed on the phone)
+  { key: 'hrMax', group: 'zones', kind: 'int', def: 0, min: 120, max: 230 },
   { key: 'setups', group: 'setups', kind: 'setups', def: DEFAULT_SETUPS }
 ]
 
@@ -66,6 +76,10 @@ export function sanitize(key, value) {
     return s.def
   }
   if (s.kind === 'name') return cleanName(value)
+  if (s.kind === 'int') {
+    const n = Math.round(Number(value))
+    return n >= s.min && n <= s.max ? n : s.def
+  }
   if (s.kind === 'setups') return sanitizeSetups(value)
   return clone(s.def)
 }

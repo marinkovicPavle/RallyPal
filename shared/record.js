@@ -53,7 +53,10 @@ function thin(hr, max) {
 
 export function makeRecord(m, end) {
   const v = view(m)
-  const h = hrStats(m.hr)
+  const dur = duration(m, end, true)
+  // heart rate after the end (a match ended long after its last point) is not part of the match
+  const hr = (m.hr || []).filter((x) => x && x[0] <= dur + 60)
+  const h = hrStats(hr)
   return {
     v: 1,
     id: m.id,
@@ -65,6 +68,8 @@ export function makeRecord(m, end) {
     first: m.first,
     mine: m.mine,
     ev: m.ev.slice(),
+    from: m.from || undefined,
+    serveStats: m.serveStats || undefined,
     setup: m.setup,
     title: m.title || '',
     names: m.names || {},
@@ -72,11 +77,11 @@ export function makeRecord(m, end) {
     draw: v.draw,
     ended: v.ended,
     score: scoreText(v),
-    dur: duration(m, end, true),
+    dur,
     stats: v.stats,
     hrAvg: h.avg,
     hrMax: h.max,
-    curve: thin(m.hr, CURVE_MAX)
+    curve: thin(hr, CURVE_MAX)
   }
 }
 
@@ -93,6 +98,8 @@ export function matchOf(rec) {
     first: rec.first,
     mine: rec.mine,
     ev: rec.ev.slice(),
+    from: rec.from || undefined,
+    serveStats: rec.serveStats || undefined,
     title: rec.title,
     names: rec.names,
     hr: (rec.curve || []).slice()
@@ -101,4 +108,60 @@ export function matchOf(rec) {
 
 export function wonCount(history) {
   return history.filter((r) => r.winner === 0 && !r.draw).length
+}
+
+// a watch still missing matches after a whole restore asks again after this long, not on every sync
+export const RESTORE_AGAIN_MS = 6 * 3600000
+
+// Which page of the phone's history the watch asks for, or -1 for none (ROAST item 8): a restore that was
+// cut short goes on where it stopped; a watch that never restored asks once; a watch with fewer matches
+// than the phone has (up to the `kept` it keeps) asks again now and then, also when it isn't empty.
+export function restoreFrom(meta, phoneTotal, have, now, kept) {
+  const m = meta || {}
+  if (Number(m.restorePage) > 0) return Number(m.restorePage)
+  if (!m.restoredAt) return 0
+  const want = Math.min(Number(phoneTotal) || 0, kept)
+  if (want > have && now - m.restoredAt >= RESTORE_AGAIN_MS) return 0
+  return -1
+}
+
+// A match entered by hand on the phone (ROAST-v2 item 10): no events, statistics or heart rate; the score as
+// typed, from your side ("6-4 3-6 10-7"). result: 'won' | 'lost' | 'none'. Returns null when the score can't
+// be read.
+export function manualRecord(o) {
+  const score = cleanScore(o.score)
+  if (score === null) return null
+  const setup = o.setup || {}
+  return {
+    v: 1,
+    id: o.id,
+    manual: true,
+    start: o.start,
+    end: o.start + o.dur * 1000,
+    sport: setup.sport,
+    rules: setup.rules,
+    doubles: !!setup.doubles,
+    first: 0,
+    mine: 0,
+    ev: [],
+    setup: setup.id || null,
+    title: o.title || '',
+    names: { me: '', opponent: o.opponent || '', partner: setup.partner || '' },
+    winner: o.result === 'won' ? 0 : o.result === 'lost' ? 1 : null,
+    draw: false,
+    ended: o.result !== 'won' && o.result !== 'lost',
+    score,
+    dur: o.dur,
+    stats: null,
+    hrAvg: null,
+    hrMax: null,
+    curve: []
+  }
+}
+
+// "6-4 6:3 7–6" -> "6-4 6-3 7-6"; '' stays ''; null when it isn't a score
+export function cleanScore(text) {
+  const s = String(text || '').replace(/[:–—]/g, '-').replace(/\s*-\s*/g, '-').replace(/[,;]/g, ' ').trim().replace(/\s+/g, ' ')
+  if (!s) return ''
+  return /^\d{1,2}-\d{1,2}( \d{1,2}-\d{1,2})*$/.test(s) ? s : null
 }

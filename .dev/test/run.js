@@ -1,15 +1,22 @@
 // Scoring tests (no watch needed): npm test
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import {
   SPORTS, OPTIONS, DOUBLES, defaultRules, sanitizeRules, sanitizeDoubles, isOfficial, paramsOf, modelOf
 } from '../../shared/rules'
-import { newMatch, addPoint, setServer, endMatch, undo, view, scoreText, duration, flow, pointPreview, flowMarks } from '../../shared/match'
+import { newMatch, addPoint, setServer, endMatch, undo, view, scoreText, duration, flow, pointPreview, flowMarks, idle, cleanFrom, fromRows } from '../../shared/match'
+import '../../shared/lang/all'
 import { LANGS, langOfZepp, setLang, t } from '../../shared/i18n'
 import { TEXT } from '../../setting/text'
 import { DEFAULT_SETUPS, MAX_SETUPS, defaults, sanitize, sanitizeSetups, findSetup } from '../../shared/schema'
 import { normalize, setValue, merge } from '../../shared/settings'
 import { setupTitle, fittedTitle, setupExtra, matchNames, teamName, partnerName } from '../../shared/setups'
-import { addHr, mergeHr, hrStats, makeRecord, matchOf, wonCount } from '../../shared/record'
+import { addHr, mergeHr, hrStats, makeRecord, matchOf, wonCount, restoreFrom, RESTORE_AGAIN_MS, manualRecord, cleanScore } from '../../shared/record'
+import { trialOf, canEdit, counts, playable, trialLine, FREE_MATCHES, MIN_MATCH_SEC } from '../../shared/licence'
+import { devHash, matchHash } from '../../shared/trialhash'
+import { hrMaxOf, zoneOf, zonesFromCurve, zonePercents, records, newRecords } from '../../shared/insights'
+import { createHistory, detailName, INDEX } from '../../shared/historystore'
+import { createLicence } from '../../app-side/licence'
 import { cardView, lastLine } from '../../shared/card'
 import { clock, hm, prettyScore, dayLabel, percent, resultOf } from '../../shared/format'
 import { keyRows, detailRows, resultLine } from '../../shared/stats'
@@ -817,6 +824,15 @@ function randomMatch(sport, rules, doubles, r, opts) {
         assert.equal(v.server !== v0.server, n1 % 2 === 1, 'tie-break serve order')
       }
     }
+    // table tennis doubles, deciding game: at 5 (10) the receivers change their order, so the next turn of
+    // the receiving pair breaks the alternation; checked by its own test
+    if (doubles && P.model === 'tt' && v.won[0] === P.win - 1 && v.won[1] === P.win - 1) {
+      const half = P.to === 21 ? 10 : 5
+      if (Math.max(v.points[0], v.points[1]) === half && Math.min(v.points[0], v.points[1]) < half) {
+        lastTurn[0] = null
+        lastTurn[1] = null
+      }
+    }
     // in doubles each team's serve turns alternate its players
     if (doubles && !manual && !v.done && ['tennis', 'tt', 'total'].includes(P.model)) {
       const turnStart = v.points[0] + v.points[1] === 0 || v.server !== v0.server
@@ -906,6 +922,18 @@ test('languages: every language has every key, with the same {placeholders}', ()
   })
 })
 
+test('languages: the watch reads the same texts from its assets (run node .dev/tools/i18n/build.mjs after a change)', () => {
+  Object.keys(LANGS).forEach((code) => {
+    ;['common.r', 'common.s'].forEach((shape) => {
+      const file = `assets/${shape}/raw/lang/${code}.json`
+      assert.ok(fs.existsSync(file), file)
+      const raw = fs.readFileSync(file, 'latin1')
+      assert.ok(!/[\x80-\xff]/.test(raw), file + ' is plain ASCII')
+      assert.deepEqual(JSON.parse(raw), LANGS[code], file + ' is out of date')
+    })
+  })
+})
+
 test('languages: the phone texts have every key in every language, with the same {placeholders}', () => {
   const en = TEXT.en
   Object.keys(TEXT).forEach((code) => {
@@ -926,6 +954,7 @@ test('languages: chosen from the watch, English for the rest', () => {
   assert.equal(langOfZepp(7), 'de')
   assert.equal(langOfZepp(20), 'pt')
   assert.equal(langOfZepp(24), 'sr')
+  assert.deepEqual([4, 9, 11, 16, 18, 22, 26, 27, 28, 29].map(langOfZepp), ['ru', 'pl', 'ja', 'nl', 'uk', 'cs', 'fi', 'nb', 'da', 'sv'])
   assert.equal(langOfZepp(99), 'en')
   setLang('sr')
   assert.equal(t('result.won'), 'POBEDA')
@@ -1011,9 +1040,12 @@ function finished(sport, seq, o = {}) {
   const m = mk(sport, o.rules, o)
   m.title = 'T'
   m.names = { me: '', opponent: o.opponent || '', partner: '' }
-  m.hr = Array.from({ length: 1500 }, (_, i) => [i * 5, 100 + (i % 50)])
-  play(m, seq)
+  // a rally every 20 seconds, so the match is long enough to count and go to Strava
+  ;[...seq].forEach((ch, i) => addPoint(m, ch === '1' ? 1 : 0, T0 + (i + 1) * 20000))
   if (o.end) endMatch(m, T0 + 3600000)
+  // heart rate through the match (makeRecord drops what comes after its end)
+  const end = duration(m, 0, true)
+  m.hr = Array.from({ length: 1500 }, (_, i) => [(i * end) / 1500, 100 + (i % 50)])
   return makeRecord(m, T0 + 3600000)
 }
 
@@ -1209,8 +1241,9 @@ function fakeNet(routes) {
   }
 }
 
+// the full version (only it sends to Strava and Intervals.icu)
 function phone(net, extra) {
-  const store = { stravaClientId: '123', stravaClientSecret: 'shh', ...(extra || {}) }
+  const store = { stravaClientId: '123', stravaClientSecret: 'shh', licence: JSON.stringify({ licensed: true }), ...(extra || {}) }
   const storage = { getItem: (k) => store[k], setItem: (k, v) => (store[k] = v) }
   return { store, core: createCore(storage, () => Date.UTC(2026, 9, 21, 18, 0), net) }
 }
@@ -1358,6 +1391,675 @@ test('intervals: a match goes as a file with heart rate, then gets its sport, ti
     assert.deepEqual([put.type, put.name], ['TableTennis', 'Table tennis · won 11–0 11–0 11–0 · vs Nikola'])
     assert.equal(core.history()[0].sync.intervalsId, 'i9')
     assert.equal(JSON.parse(store.status).intervals.key, 'conn.sent')
+  })
+})
+
+// ---------------------------------------------------------------- fixes before the store (ROAST items 6, 8, 9, 10, 13)
+
+test('serve: rally scoring in doubles, opponents first: the player you named serves your first serve (ROAST 10)', () => {
+  for (const sport of ['badminton', 'pickleball']) {
+    const rules = sport === 'pickleball' ? { scoring: 'rally' } : undefined
+    const a = mk(sport, rules, { doubles: true, first: 1, mine: 1 })
+    play(a, '110')
+    assert.equal(srv(view(a)), '01L', sport + ': partner, from the left at 1')
+    play(a, '0')
+    assert.equal(srv(view(a)), '01R', sport + ': the same server moves right')
+    const b = mk(sport, rules, { doubles: true, first: 1, mine: 0 })
+    play(b, '0')
+    assert.equal(srv(view(b)), '00L', sport + ': you')
+    // serving first, nothing changes: the named player serves from the right
+    const c = mk(sport, rules, { doubles: true, first: 0, mine: 1 })
+    assert.equal(srv(view(c)), '01R')
+  }
+})
+
+test('serve: pickleball, server changed by hand to the other side starts from the right (ROAST 10)', () => {
+  const m = mk('pickleball', undefined, { doubles: true, first: 0 })
+  // side out to them, they score (their server moves left), lose one (second server), side out back to you
+  play(m, '1100')
+  assert.equal(view(m).server, 0)
+  setServer(m, 1, 0, T0 + 999000)
+  const v = view(m)
+  assert.equal(srv(v), '10R')
+  assert.ok(v.call.endsWith('-1'), 'first server of the side: ' + v.call)
+  setServer(m, 0, 1, T0 + 999000)
+  assert.equal(srv(view(m)), '01R', 'you named the partner')
+})
+
+test('serve: table tennis doubles, deciding game: the receivers change order at 5 (ROAST 10)', () => {
+  const m = mk('tabletennis', undefined, { doubles: true })
+  play(m, rep('0', 11) + rep('1', 11) + rep('0', 11) + rep('1', 11))
+  const turn = () => {
+    const v = view(m)
+    return `${v.server}${v.player}`
+  }
+  const cycle = []
+  for (let i = 0; i < 4; i++) {
+    cycle.push(turn())
+    play(m, '01')
+  }
+  assert.deepEqual(view(m).points, [4, 4])
+  assert.equal(turn(), cycle[0])
+  play(m, '0')
+  assert.equal(turn(), cycle[0], 'the server finishes the turn')
+  const recv = 1 - Number(cycle[0][0])
+  const swapped = cycle.map((x) => (Number(x[0]) === recv ? `${recv}${1 - Number(x[1])}` : x))
+  play(m, '1')
+  const after = [turn()]
+  play(m, '01')
+  after.push(turn())
+  play(m, '01')
+  after.push(turn())
+  assert.deepEqual(after, swapped.slice(1, 4))
+  // not in the other games
+  const n = mk('tabletennis', undefined, { doubles: true })
+  const order = []
+  for (let i = 0; i < 5; i++) {
+    order.push(`${view(n).server}${view(n).player}`)
+    play(n, '01')
+  }
+  assert.equal(order[4], order[0])
+})
+
+test('change ends: tennis after odd games and every 6 points of a tie-break (ROAST 14)', () => {
+  const m = mk('tennis')
+  play(m, '000')
+  assert.equal(view(m).changeEnds, false, 'inside a game')
+  play(m, '0')
+  assert.equal(view(m).changeEnds, true, 'after the first game')
+  play(m, '1111')
+  assert.equal(view(m).changeEnds, false, 'after the second game')
+  play(m, '0')
+  assert.equal(view(m).changeEnds, false, 'the next point clears it')
+  play(m, '000')
+  assert.equal(view(m).changeEnds, true, 'after the third game')
+  // 6-6, then the tie-break: every 6 points
+  const t = mk('tennis')
+  play(t, holds(12))
+  assert.equal(view(t).tb, 'tb')
+  assert.equal(view(t).changeEnds, false, '12 games: even')
+  play(t, '01010')
+  assert.equal(view(t).changeEnds, false)
+  play(t, '1')
+  assert.equal(view(t).changeEnds, true, '6 points into the tie-break')
+  play(t, '0000')
+  assert.equal(view(t).sets.length, 1)
+  assert.equal(view(t).changeEnds, true, 'after a 7-6 set (13 games)')
+})
+
+test('change ends: after each game, and halfway through the last game (ROAST 14)', () => {
+  const tt = mk('tabletennis')
+  play(tt, rep('0', 11))
+  assert.equal(view(tt).changeEnds, true, 'table tennis: after the game')
+  play(tt, '0')
+  assert.equal(view(tt).changeEnds, false, 'not in the first games')
+  const n = mk('tabletennis')
+  play(n, rep('0', 11) + rep('1', 11) + rep('0', 11) + rep('1', 11) + '00001')
+  assert.equal(view(n).changeEnds, false)
+  play(n, '0')
+  assert.deepEqual(view(n).points, [5, 1])
+  assert.equal(view(n).changeEnds, true, 'deciding game: first to 5')
+  play(n, '1111')
+  play(n, '0')
+  assert.equal(view(n).changeEnds, false, 'only once')
+  const b = mk('badminton')
+  play(b, rep('0', 21) + rep('1', 21) + rep('0', 10))
+  assert.equal(view(b).changeEnds, false)
+  play(b, '0')
+  assert.equal(view(b).changeEnds, true, 'badminton third game: 11')
+  const sq = mk('squash')
+  play(sq, rep('0', 11))
+  assert.equal(view(sq).changeEnds, false, 'squash: never')
+  const p1 = mk('pickleball', undefined, { doubles: false })
+  play(p1, rep('0', 6))
+  assert.equal(view(p1).changeEnds, false, 'one game to 11: no change')
+  const p15 = mk('pickleball', { to: 15, scoring: 'rally' }, { doubles: false })
+  play(p15, rep('0', 8))
+  assert.equal(view(p15).changeEnds, true, 'one game to 15: at 8')
+  const am = mk('padel', { format: 'total', total: 16 })
+  play(am, '0000')
+  assert.equal(view(am).changeEnds, false, 'Americano: no change')
+})
+
+test('from a score: a match picked up at sets, games and points (ROAST 18)', () => {
+  const at = (sport, rules, o, from) => newMatch({ id: 'x', sport, rules, doubles: o.doubles }, { first: o.first || 0, mine: o.mine || 0, from }, T0)
+  assert.deepEqual(fromRows('tennis'), [['sets', 1], ['games', 6]])
+  assert.deepEqual(fromRows('tabletennis'), [['games', 2], ['points', 10]])
+  assert.deepEqual(fromRows('padel', { format: 'total', total: 24 }), [['points', 23]])
+  // tennis: a set up, 3-2, the opponents serve the next game
+  const m = at('tennis', undefined, { first: 1 }, { sets: [1, 0], games: [3, 2] })
+  let v = view(m)
+  assert.deepEqual([v.won, v.games, v.server], [[1, 0], [3, 2], 1])
+  assert.equal(scoreText(v), '3-2', 'the set before has no known games')
+  play(m, '1111')
+  assert.equal(view(m).changeEnds, false, '3-3: six games in this set, no change')
+  play(m, '0000')
+  assert.equal(view(m).changeEnds, true, '4-3: seven games, change of ends')
+  play(m, holds(2, 1).replace(/1/g, '0'))
+  v = view(m)
+  assert.equal(v.done, true)
+  assert.equal(v.winner, 0, 'two sets: the one before and 6-3')
+  assert.equal(scoreText(v), '6-3')
+  const rec = makeRecord(m, T0 + 3600000)
+  assert.deepEqual(rec.from, { sets: [1, 0], games: [3, 2] })
+  assert.equal(view(matchOf(rec)).winner, 0)
+  assert.ok(flowMarks(rec).wins.length > 0)
+  // a set already over or out of range is not a start; 0-0 is a normal start
+  assert.equal(cleanFrom(m, { sets: [0, 0], games: [6, 2] }), null)
+  assert.equal(cleanFrom(m, { sets: [0, 0], games: [0, 0] }), null)
+  assert.deepEqual(cleanFrom(m, { sets: [5, 0], games: [9, 5] }), { sets: [1, 0], games: [6, 5] }, 'kept in range')
+  // a super tie-break at one set all
+  const s = at('tennis', { finalSet: 'super' }, {}, { sets: [1, 1] })
+  assert.equal(view(s).tb, 'super')
+  // table tennis: games 1-2, 5-3 in the fourth, the opponents serving now
+  const tt = at('tabletennis', undefined, { first: 1 }, { games: [1, 2], points: [5, 3] })
+  v = view(tt)
+  assert.deepEqual([v.won, v.points, v.server], [[1, 2], [5, 3], 1])
+  play(tt, rep('1', 8))
+  assert.equal(view(tt).winner, 1)
+  // pickleball doubles, side-out: 4-2, your team serving, first server
+  const pb = at('pickleball', undefined, { doubles: true, first: 0, mine: 1 }, { points: [4, 2] })
+  v = view(pb)
+  assert.deepEqual([v.server, v.player, v.call], [0, 1, '4-2-1'])
+})
+
+test('serve statistics: aces, double faults, first and second serve (ROAST 20)', () => {
+  const m = mk('tennis')
+  m.serveStats = true
+  // you serve the first game: an ace, a double fault, a point won on the second serve, a first-serve point
+  addPoint(m, 0, T0 + 1000, 'a')
+  addPoint(m, 1, T0 + 2000, 'd')
+  addPoint(m, 0, T0 + 3000, '2')
+  addPoint(m, 0, T0 + 4000)
+  const v = view(m).stats.serve
+  assert.deepEqual([v.aces, v.doubleFaults, v.second, v.secondWon], [[1, 0], [1, 0], [2, 0], [1, 0]])
+  assert.deepEqual([v.firstIn[0], v.firstWon[0]], [2, 2])
+  assert.equal(view(m).games[0], 0, '3-1 in points, the game goes on')
+  addPoint(m, 0, T0 + 5000)
+  assert.equal(view(m).games[0], 1)
+  const rec = makeRecord(m, T0 + 6000)
+  assert.equal(rec.serveStats, true)
+  const rows = detailRows(rec).map((r) => r[0])
+  assert.ok(rows.indexOf('Aces') >= 0 && rows.indexOf('2nd serve won') >= 0)
+  assert.equal(detailRows(rec).filter((r) => r[0] === '1st serve in')[0][1], '60%')
+  // undo goes through the kinds; a match without the setting has no serve rows
+  undo(m)
+  assert.equal(view(m).stats.serve.aces[0], 1)
+  assert.equal(view(mk('tennis')).stats.serve, null)
+  assert.equal(view({ ...mk('squash'), serveStats: true }).stats.serve, null, 'tennis and padel only')
+})
+
+test('rest: the rest each sport allows before the next rally (ROAST 16)', () => {
+  const m = mk('tennis')
+  play(m, holds(1))
+  assert.deepEqual([view(m).changeEnds, view(m).rest], [true, 0], 'no rest after the first game of a set')
+  play(m, holds(2, 1))
+  assert.deepEqual([view(m).changeEnds, view(m).rest], [true, 90], 'change of ends after the third game')
+  play(m, '0')
+  assert.equal(view(m).rest, 0, 'the next point ends it')
+  const s = mk('tennis')
+  play(s, rep('0', 24))
+  assert.equal(view(s).sets.length, 1)
+  assert.equal(view(s).rest, 120, 'between sets')
+  play(s, rep('0', 24))
+  assert.equal(view(s).done, true)
+  assert.equal(view(s).rest, 0, 'not after the match')
+  const tt = mk('tabletennis')
+  play(tt, rep('0', 11))
+  assert.equal(view(tt).rest, 60)
+  const b = mk('badminton')
+  play(b, rep('0', 10))
+  assert.equal(view(b).rest, 0)
+  play(b, '0')
+  assert.equal(view(b).rest, 60, 'badminton: the interval at 11')
+  play(b, '1')
+  assert.equal(view(b).rest, 0)
+  play(b, rep('0', 10))
+  assert.equal(view(b).rest, 120, 'between games')
+  play(b, rep('0', 11))
+  assert.equal(view(b).rest, 60, 'the interval in the next game too')
+  const sq = mk('squash')
+  play(sq, rep('0', 11))
+  assert.equal(view(sq).rest, 90)
+  const p = mk('pickleball', { games: 2, scoring: 'rally' }, { doubles: false })
+  play(p, rep('0', 11))
+  assert.equal(view(p).rest, 120)
+  const am = mk('padel', { format: 'total', total: 16 })
+  play(am, rep('0', 8))
+  assert.equal(view(am).rest, 0)
+})
+
+test('end by hand: the players say who won, or no result (ROAST 17)', () => {
+  const m = mk('tennis')
+  play(m, holds(5))
+  endMatch(m, T0 + 600000, 1)
+  let v = view(m)
+  assert.deepEqual([v.done, v.ended, v.winner], [true, true, 1])
+  const rec = makeRecord(m, T0 + 600000)
+  assert.equal(resultOf(rec), 'lost')
+  assert.equal(resultLine(rec).text, 'YOU LOST')
+  undo(m)
+  assert.equal(view(m).done, false, 'undo takes the ending back')
+  endMatch(m, T0 + 600000)
+  v = view(m)
+  assert.deepEqual([v.ended, v.winner], [true, null])
+  assert.equal(resultOf(makeRecord(m, T0 + 600000)), 'ended')
+  // a round to a total keeps its winner by the points
+  const am = mk('padel', { format: 'total', total: 24 })
+  play(am, '0001')
+  endMatch(am, T0 + 600000, 1)
+  assert.equal(view(am).winner, 0)
+})
+
+test('record: a match left open and ended the next day ends a minute after its last point (ROAST 6)', () => {
+  const m = mk('tennis')
+  ;[0, 1, 0].forEach((w, i) => addPoint(m, w, T0 + (i + 1) * 30000))
+  assert.equal(idle(m, T0 + 90000 + 60000), false)
+  assert.equal(idle(m, T0 + 90000 + 1801000), true)
+  m.hr = [[30, 120], [90, 130], [5000, 90], [57000, 80]]
+  endMatch(m, T0 + 16 * 3600000)
+  const rec = makeRecord(m, m.start + duration(m, 0, true) * 1000)
+  assert.equal(rec.dur, 150)
+  assert.equal(rec.end, T0 + 150000)
+  assert.deepEqual(rec.curve.map((x) => x[0]), [30, 90])
+  assert.equal(rec.hrMax, 130)
+  // ended a few minutes after the last point: the real time stays
+  const n = mk('tennis')
+  addPoint(n, 0, T0 + 30000)
+  endMatch(n, T0 + 330000)
+  assert.equal(duration(n, 0, true), 330)
+})
+
+test('restore: the watch asks for what it is missing and goes on where it stopped (ROAST 8)', () => {
+  const now = T0
+  assert.equal(restoreFrom({}, 61, 1, now, 200), 0, 'never restored, even with a match of its own')
+  assert.equal(restoreFrom({ restoredAt: now - 1000, restorePage: 2 }, 100, 40, now, 200), 2, 'cut short: goes on')
+  assert.equal(restoreFrom({ restoredAt: now - 1000 }, 61, 1, now, 200), -1, 'just restored: not again at once')
+  assert.equal(restoreFrom({ restoredAt: now - RESTORE_AGAIN_MS }, 61, 1, now, 200), 0, 'still missing later: asks again')
+  assert.equal(restoreFrom({ restoredAt: now - RESTORE_AGAIN_MS }, 900, 200, now, 200), -1, 'has all it keeps')
+})
+
+test('send: a short match and a match in the trial stay off Strava (ROAST 13)', () => {
+  const net = fakeNet({ 'GET /api/v3/athlete/activities': { status: 200, data: [] } })
+  const short = { ...finished('tennis', rep('0', 12)), id: 's' }
+  assert.ok(short.dur < MIN_MATCH_SEC)
+  const a = phone(net, { stravaAuth: AUTH })
+  const long = finished('tennis', rep('0', 48))
+  const trialPhone = phone(net, { stravaAuth: AUTH, licence: '' })
+  return a.core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: 's', rec: short }] })
+    .then(() => assert.deepEqual(JSON.parse(a.store.outbox || '[]'), [], 'short: not queued'))
+    .then(() => trialPhone.core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: long.id, rec: long }] }))
+    .then(() => trialPhone.core.sendOutbox())
+    .then((r) => {
+      assert.deepEqual(r, { sent: 0, failed: 0, waiting: 0 })
+      assert.equal(net.calls.length, 0)
+    })
+})
+
+test('send: Intervals.icu keeps the activity id at once, so a failed update never adds a second one (ROAST 9)', () => {
+  let putOk = false
+  const net = fakeNet({
+    'POST /api/v1/athlete/i42/activities': { status: 200, data: { id: 'i9' } },
+    'PUT /api/v1/activity/i9': () => (putOk ? { status: 200, data: { id: 'i9' } } : { status: 503, data: null })
+  })
+  const { core } = phone(net, { stravaClientId: '', intervalsKey: 'k', intervalsAthlete: 'i42' })
+  const rec = finished('squash', rep('0', 33))
+  return core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: rec.id, rec }] }).then(() => core.sendOutbox()).then((r) => {
+    assert.equal(r.failed, 1)
+    assert.equal(core.history()[0].sync.intervalsId, 'i9')
+    putOk = true
+    return core.sendOutbox()
+  }).then((r) => {
+    assert.equal(r.sent, 1)
+    assert.equal(net.calls.filter((c) => c.method === 'POST').length, 1, 'one activity')
+  })
+})
+
+test('send: a match deleted on the watch (UNDO) and saved again updates what was sent (ROAST 9)', () => {
+  const net = fakeNet({
+    'POST /api/v1/athlete/i42/activities': { status: 200, data: { id: 'i9' } },
+    'PUT /api/v1/activity/i9': { status: 200, data: { id: 'i9' } }
+  })
+  const { core } = phone(net, { stravaClientId: '', intervalsKey: 'k', intervalsAthlete: 'i42' })
+  const rec = finished('squash', rep('0', 33))
+  const again = { ...rec, score: '11-0 11-0 10-0', sync: {} }
+  return core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: rec.id, rec }] }).then(() => core.sendOutbox())
+    .then(() => core.sync({ settings: normalize(null), items: [{ op: 'delete', id: rec.id }] }))
+    .then(() => core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: rec.id, rec: again }] }))
+    .then(() => core.sendOutbox())
+    .then(() => {
+      assert.equal(net.calls.filter((c) => c.method === 'POST').length, 1, 'no second activity')
+      assert.equal(net.calls.filter((c) => c.method === 'PUT').length, 2, 'the first one is updated')
+    })
+})
+
+test('send: matches that keep failing wait for Retry now and never hold up newer ones (ROAST 9)', () => {
+  const net = fakeNet({
+    'GET /api/v3/athlete/activities': { status: 200, data: [] },
+    'POST /api/v3/activities': (req) => (JSON.parse(req.body).start_date_local.endsWith('00') && JSON.parse(req.body).name.indexOf('Squash') === 0
+      ? { status: 201, data: { id: 5 } } : { status: 500, data: null }),
+    'PUT /api/v3/activities/5': { status: 200, data: { id: 5 } }
+  })
+  const { store, core } = phone(net, { stravaAuth: AUTH })
+  const bad = [1, 2, 3, 4, 5, 6].map((i) => ({ ...finished('tennis', rep('0', 48)), id: 'b' + i, start: T0 - i * 86400000, curve: [] }))
+  const good = { ...finished('squash', rep('0', 33)), id: 'g', curve: [] }
+  return core.sync({ settings: normalize(null), items: bad.map((rec) => ({ op: 'upsert', id: rec.id, rec })) })
+    .then(() => core.sync({ settings: normalize(null), items: [{ op: 'upsert', id: 'g', rec: good }] }))
+    .then(() => core.sendOutbox(5))
+    .then(() => core.sendOutbox(5))
+    .then(() => {
+      assert.ok(core.history().filter((x) => x.id === 'g')[0].sync.stravaId, 'the newer match went')
+      for (let i = 0; i < 6; i++) store.outbox = JSON.stringify(JSON.parse(store.outbox).map((x) => ({ ...x, tries: 5 })))
+      const before = net.calls.length
+      return core.sendOutbox(5).then(() => {
+        assert.equal(net.calls.length, before, 'failed five times: waits for Retry now')
+        return core.sendOutbox(5, true)
+      }).then(() => assert.ok(net.calls.length > before, 'Retry now tries them'))
+    })
+})
+
+test('strava: Connect again after Strava took the access back uses the new sign-in (ROAST 9)', () => {
+  const net = fakeNet({
+    'POST /oauth/token': (req) => (JSON.parse(req.body).grant_type === 'authorization_code'
+      ? { status: 200, data: { access_token: 'new', refresh_token: 'r2', expires_at: 2e9 } } : { status: 400, data: {} }),
+    'GET /api/v3/athlete': (req) => (req.headers.Authorization === 'Bearer new' ? { status: 200, data: { firstname: 'Pavle' } } : { status: 401, data: {} })
+  })
+  const { store, core } = phone(net, { stravaAuth: AUTH, stravaCode: 'fresh' })
+  return core.stravaCheck().then((ok) => {
+    assert.equal(ok, true)
+    assert.equal(store.stravaCode, '')
+    assert.equal(JSON.parse(store.stravaAuth).access_token, 'new')
+  })
+})
+
+test('strava: from 4 January 2027 the new API address goes first, the old one is the fallback (ROAST 5)', () => {
+  const calls = []
+  const make = (newUp) => ({
+    http(req) {
+      calls.push(req.url)
+      if (req.url.startsWith('https://api-v3.strava.com')) return newUp ? Promise.resolve({ status: 200, data: { firstname: 'New' } }) : Promise.reject(new Error('no host'))
+      return Promise.resolve({ status: 200, data: { firstname: 'Old' } })
+    },
+    wait: () => Promise.resolve()
+  })
+  const later = JSON.stringify({ access_token: 'a', refresh_token: 'r', expires_at: Date.UTC(2028, 0, 1) / 1000 })
+  const store = { stravaClientId: '1', stravaClientSecret: 's', stravaAuth: later }
+  const storage = { getItem: (k) => store[k], setItem: (k, v) => (store[k] = v) }
+  const before = createCore(storage, () => Date.UTC(2026, 11, 31), make(true))
+  return before.stravaCheck().then(() => {
+    assert.deepEqual(calls, ['https://www.strava.com/api/v3/athlete'], 'old address before the switch')
+    calls.length = 0
+    const down = createCore(storage, () => Date.UTC(2027, 0, 5), make(false))
+    return down.stravaCheck()
+  }).then((ok) => {
+    assert.equal(ok, true)
+    assert.deepEqual(calls, ['https://api-v3.strava.com/athlete', 'https://www.strava.com/api/v3/athlete'], 'new first, then old')
+    assert.equal(store.stravaBase, 'https://www.strava.com/api/v3')
+    calls.length = 0
+    const up = createCore(storage, () => Date.UTC(2027, 0, 6), make(true))
+    return up.stravaCheck()
+  }).then(() => {
+    assert.equal(calls[0], 'https://www.strava.com/api/v3/athlete', 'the one that answered goes first')
+  })
+})
+
+test('strava: a sign-in made offline is kept for the next try (ROAST 9)', () => {
+  const offline = { http: () => Promise.reject(new Error('no internet')), wait: () => Promise.resolve() }
+  const { store, core } = phone(offline, { stravaCode: 'c0de' })
+  return core.stravaCheck().then((ok) => {
+    assert.equal(ok, false)
+    assert.equal(store.stravaCode, 'c0de')
+    assert.equal(JSON.parse(store.status).strava.key, 'err.offline')
+  })
+})
+
+// ---------------------------------------------------------------- the history in files (ROAST item 11)
+
+function memoryFiles() {
+  const files = {}
+  let writes = 0
+  return {
+    files,
+    writes: () => writes,
+    // as the watch's readJson: a file that doesn't parse reads as missing
+    read: (name) => {
+      try {
+        return name in files ? JSON.parse(files[name]) : undefined
+      } catch (e) {
+        return undefined
+      }
+    },
+    write: (name, value) => {
+      writes++
+      files[name] = JSON.stringify(value)
+      return true
+    },
+    remove: (name) => delete files[name]
+  }
+}
+
+test('history files: a light index and one file per match; a match opened whole', () => {
+  const io = memoryFiles()
+  const h = createHistory(io, { kept: 3, curvesKept: 1, curvesUnsent: 2 })
+  const recs = [1, 2, 3].map((i) => ({ ...finished('tennis', rep('0', 48)), id: 'm' + i, start: T0 + i * 1000, curve: [[0, 120], [5, 130]] }))
+  recs.forEach((r) => h.put(r))
+  const index = JSON.parse(io.files[INDEX])
+  assert.equal(index.length, 3)
+  assert.ok(index.every((x) => !x.ev && !x.curve), 'no events or curves in the index')
+  assert.equal(index[0].id, 'm3', 'newest first')
+  const whole = h.get('m2')
+  assert.equal(whole.ev.length, recs[1].ev.length)
+  assert.equal(whole.score, recs[1].score)
+  assert.equal(whole.hc, undefined)
+  // the curve stays only on the newest match (the others are with the phone)
+  assert.ok(h.get('m3').curve)
+  assert.equal(h.get('m1').curve, undefined)
+  // the oldest goes when a fourth comes, and so does its file
+  h.put({ ...recs[0], id: 'm4', start: T0 + 9000 })
+  assert.equal(h.list().length, 3)
+  assert.equal(io.files[detailName('m1')], undefined)
+  assert.ok(h.remove('m4'))
+  assert.equal(io.files[detailName('m4')], undefined)
+  assert.equal(h.get('m4'), null)
+})
+
+test('history files: an index broken by a switch-off is read from its copy; an old one-file history is split', () => {
+  const io = memoryFiles()
+  const h = createHistory(io, {})
+  const rec = finished('squash', rep('0', 33))
+  h.put(rec)
+  io.files[INDEX] = '[{"id":"m'
+  assert.equal(h.list().length, 1, 'read from history.json.bak')
+  assert.equal(h.get(rec.id).ev.length, rec.ev.length)
+  // the history as 1.0 wrote it: whole records in one file
+  const old = memoryFiles()
+  old.files[INDEX] = JSON.stringify([rec])
+  const h2 = createHistory(old, {})
+  assert.equal(h2.list()[0].ev, undefined)
+  assert.ok(old.files[detailName(rec.id)])
+  assert.equal(h2.get(rec.id).ev.length, rec.ev.length)
+  // restore adds only what is missing; names change in the index
+  assert.equal(h2.addMissing([rec, { ...rec, id: 'x', start: T0 - 5000 }]), 1)
+  assert.ok(h2.update((x) => (x.id === 'x' ? ((x.names = { opponent: 'Ana' }), true) : false)))
+  assert.equal(h2.get('x').names.opponent, 'Ana')
+})
+
+// ---------------------------------------------------------------- v2: heart rate zones and records
+
+test('zones: the maximum, the zone of a heart rate, seconds per zone and percents (ROAST-v2 4)', () => {
+  assert.equal(hrMaxOf({ hrMax: 0 }, 40), 180)
+  assert.equal(hrMaxOf({ hrMax: 0 }, 0), 190, 'no age: 190')
+  assert.equal(hrMaxOf({ hrMax: 175 }, 40), 175, 'the user\'s own')
+  assert.equal(sanitize('hrMax', '400'), 0)
+  assert.equal(sanitize('hrMax', '182'), 182)
+  assert.equal(zoneOf(100, 200), 0)
+  assert.equal(zoneOf(120, 200), 1)
+  assert.equal(zoneOf(150, 200), 2, '75%: Z3')
+  assert.equal(zoneOf(195, 200), 4)
+  // 10 s at 100 (Z1), 10 s at 150 (Z3), 185 (Z5) then a gap of 5 minutes (only 60 s count), 120 (Z2) to the
+  // end of the match; a reading of 30 is no heart rate
+  const sec = zonesFromCurve([[0, 100], [10, 150], [20, 185], [320, 120], [330, 30]], 340, 200)
+  assert.deepEqual(sec, [10, 20, 10, 0, 60])
+  assert.equal(zonesFromCurve([], 100, 200), null)
+  const pct = zonePercents([1, 1, 1, 0, 0])
+  assert.equal(pct.reduce((a, b) => a + b, 0), 100)
+  assert.equal(pct[3], 0)
+})
+
+test('records: longest match, point streak, wins in a row, matches in a week; celebrated from the 4th (ROAST-v2 5)', () => {
+  const day = 86400000
+  const mon = new Date(2026, 9, 19, 18, 0).getTime()
+  const m = (i, dur, won, streak) => ({ id: 'r' + i, start: mon + i * day, dur, winner: won ? 0 : 1, stats: { streak: [streak, 1] } })
+  const h = [m(0, 3000, true, 5), m(1, 4000, true, 7), m(2, 2000, false, 3), m(3, 3500, true, 4)]
+  const r = records(h)
+  assert.deepEqual([r.longest.value, r.streak.value, r.winRun.value, r.week.value], [4000, 7, 2, 4])
+  assert.equal(r.longest.at, h[1].start)
+  assert.deepEqual(newRecords(h.slice(0, 2), m(2, 9000, true, 9)), [], 'the first matches are not celebrated')
+  const next = m(4, 5000, true, 2)
+  assert.deepEqual(newRecords(h, next).map((x) => x.kind), ['longest', 'week'])
+  assert.deepEqual(newRecords(h.concat([next]), next).map((x) => x.kind), ['longest', 'week'], 'the match already in the history')
+})
+
+// ---------------------------------------------------------------- free trial and KiezelPay (phase 5)
+
+test('trial: 3 free matches of 5 minutes or more, then locked; what the trial can change', () => {
+  setLang('en')
+  assert.equal(FREE_MATCHES, 3)
+  const tr0 = trialOf({})
+  assert.deepEqual(tr0, { licensed: false, used: 0, left: 3, locked: false })
+  assert.equal(trialLine(tr0), 'Free matches left: 3')
+  const tr3 = trialOf({ trialIds: ['a', 'b', 'c'] })
+  assert.equal(tr3.locked, true)
+  assert.equal(trialLine(tr3), 'Free trial ended')
+  assert.equal(trialOf({ used: 2 }).left, 1)
+  assert.equal(trialOf({ licensed: true, trialIds: ['a', 'b', 'c'] }).locked, false)
+  assert.equal(counts({ dur: 299 }), false)
+  assert.equal(counts({ dur: 300 }), true)
+  assert.equal(canEdit('vibePoint', tr0), true)
+  assert.equal(canEdit('myName', tr0), false, 'names are the full version')
+  assert.equal(canEdit('setups', tr0), false)
+  assert.equal(canEdit('vibePoint', tr3), false, 'read-only after the trial')
+  assert.equal(canEdit('lang', tr3), true)
+  assert.equal(canEdit('myName', trialOf({ licensed: true })), true)
+  const s = { id: 'x', sport: 'padel', rules: { ...defaultRules('padel'), deuce: 'noad' }, doubles: true, name: 'Friday', opponent: 'Luka', partner: 'Ana' }
+  assert.deepEqual(playable(s, tr0), { ...s, rules: defaultRules('padel'), name: '', opponent: '', partner: '' })
+  assert.equal(playable(s, trialOf({ licensed: true })), s)
+})
+
+function licenceIo(routes, extra) {
+  const store = { ...(extra || {}) }
+  const net = fakeNet(routes)
+  const io = {
+    get: (k) => store[k] || '',
+    set: (k, v) => (store[k] = v),
+    readJson: (k, f) => (store[k] ? JSON.parse(store[k]) : f),
+    writeJson: (k, v) => (store[k] = JSON.stringify(v)),
+    http: net.http,
+    now: () => T0
+  }
+  return { store, net, io }
+}
+
+test('trial service: the phone sends hashes only and gets back what the watch used before a reinstall', () => {
+  const key = 'u:WATCH1'
+  const old = matchHash(key, 'm1')
+  const { store, net, io } = licenceIo({ 'POST /v1/trial': (req) => {
+    const b = JSON.parse(req.body)
+    return { status: 200, data: { ids: [old].concat(b.ids).slice(0, 3) } }
+  } })
+  const lic = createLicence(io, 'APP')
+  return lic.trial({ key, ids: ['m2'] }).then((r) => {
+    const body = JSON.parse(net.calls[0].body)
+    assert.equal(body.dev, devHash(key))
+    assert.equal(body.dev.length, 64)
+    assert.deepEqual(body.ids, [matchHash(key, 'm2')])
+    assert.ok(net.calls[0].body.indexOf('WATCH1') < 0, 'the watch ID never leaves the phone')
+    assert.deepEqual(r.ids, ['s:' + old, 'm2'])
+    assert.equal(JSON.parse(store.licence).used, 2)
+    assert.notEqual(devHash(key), devHash('u:WATCH2'))
+  })
+})
+
+test('trial service: offline the watch keeps its own count', () => {
+  const { io } = licenceIo({})
+  io.http = () => Promise.reject(new Error('offline'))
+  return createLicence(io, 'APP').trial({ key: 'u:W', ids: ['m1'] }).then((r) => assert.equal(r, null))
+})
+
+test('kiezelpay: a payment code, then licensed; a licensed watch unlocks a new phone', () => {
+  let paid = false
+  const { store, net, io } = licenceIo({ 'GET /api/v3/status': () => ({ status: 200, data: paid ? { status: 'licensed' } : { status: 'unlicensed', paymentCode: 482913 } }) })
+  const lic = createLicence(io, '999')
+  return lic.licence({ buy: true, used: 3, device: 8519936 }).then((r) => {
+    assert.deepEqual(r, { licensed: false, code: '482913' })
+    const url = net.calls[0].url
+    assert.ok(url.indexOf('appid=999') > 0 && url.indexOf('platform=zepp') > 0 && url.indexOf('test=false') > 0)
+    paid = true
+    return lic.licence({ buy: true })
+  }).then((r) => {
+    assert.equal(r.licensed, true)
+    assert.equal(lic.licensed(), true)
+    // a new phone: the watch says it is unlocked
+    const fresh = licenceIo({})
+    const lic2 = createLicence(fresh.io, '999')
+    lic2.fromWatch({ licensed: true })
+    assert.equal(lic2.licensed(), true)
+    assert.equal(JSON.parse(store.licence).code, '')
+  })
+})
+
+test('kiezelpay: without the app ID the unlock screen hears that KiezelPay cannot be reached', () => {
+  const { io, net } = licenceIo({})
+  return createLicence(io, '').licence({ buy: true }).then(
+    () => assert.fail('should not resolve'),
+    (e) => {
+      assert.ok(/app ID/.test(e.message))
+      assert.equal(net.calls.length, 0)
+    }
+  )
+})
+
+test('sync: the answer carries the trial, the licence and how many matches the phone keeps', () => {
+  const { core } = phone(fakeNet({ 'POST /v1/trial': { status: 200, data: { ids: [] } } }), { licence: '' })
+  return core.sync({ settings: normalize(null), items: [], trial: { key: 'u:W', ids: [] }, used: 1 }).then((res) => {
+    assert.equal(res.total, 0)
+    assert.deepEqual(res.trial, { ids: [] })
+    assert.deepEqual(res.licence, { licensed: false })
+  })
+})
+
+test('a match added by hand: the score as typed, to the watch until it has it, to Strava as a manual activity (ROAST-v2 10)', () => {
+  assert.equal(cleanScore('6-4  6:3, 7–6'), '6-4 6-3 7-6')
+  assert.equal(cleanScore(''), '')
+  assert.equal(cleanScore('won easily'), null)
+  const setup = { id: 'tennis', sport: 'tennis', rules: defaultRules('tennis'), doubles: false, opponent: 'Marko' }
+  const rec = manualRecord({ id: 'h1', start: T0, dur: 3600, setup, title: 'Tennis', result: 'won', score: '6-4 6-3', opponent: 'Marko' })
+  assert.deepEqual([rec.winner, rec.ended, rec.score, rec.names.opponent, rec.ev.length, rec.manual], [0, false, '6-4 6-3', 'Marko', 0, true])
+  assert.equal(resultOf(rec), 'won')
+  assert.deepEqual(detailRows(rec)[0], ['Duration', '1:00:00'])
+  assert.equal(manualRecord({ id: 'h2', start: T0, dur: 60, setup, result: 'won', score: 'x' }), null)
+  const none = manualRecord({ id: 'h3', start: T0, dur: 600, setup, result: 'none', score: '' })
+  assert.equal(resultOf(none), 'ended')
+  // the phone sends it with every sync until the watch says it has it
+  const net = fakeNet({
+    'GET /api/v3/athlete/activities': { status: 200, data: [] },
+    'POST /api/v3/activities': { status: 201, data: { id: 44 } },
+    'PUT /api/v3/activities/44': { status: 200, data: { id: 44 } }
+  })
+  const { store, core } = phone(net, { stravaAuth: AUTH, history: JSON.stringify([rec]), phoneAdds: JSON.stringify(['h1']) })
+  return core.sync({ settings: normalize(null), items: [] }).then((res) => {
+    assert.deepEqual(res.adds.map((x) => x.id), ['h1'])
+    return core.sync({ settings: normalize(null), items: [], addsDone: ['h1'] })
+  }).then((res) => {
+    assert.deepEqual(res.adds, [])
+    assert.deepEqual(JSON.parse(store.phoneAdds), [])
+    core.added('h1')
+    return core.sendOutbox()
+  }).then((r) => {
+    assert.equal(r.sent, 1)
+    const post = net.calls.filter((c) => c.method === 'POST')[0]
+    assert.ok(post.url.endsWith('/activities'), 'a manual activity: no heart rate file')
+    assert.equal(JSON.parse(post.body).elapsed_time, 3600)
   })
 })
 

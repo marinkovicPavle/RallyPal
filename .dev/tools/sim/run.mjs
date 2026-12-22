@@ -18,6 +18,10 @@ const require = createRequire(import.meta.url)
 const esbuild = require(process.env.ESBUILD || 'esbuild')
 
 const OUT = process.argv[2] || path.join(here, 'out')
+// the app's language files, as the watch reads them from its assets (utils/lang.js)
+const ASSETS = {}
+const LANG_DIR = path.join(root, 'assets', 'common.r', 'raw', 'lang')
+fs.readdirSync(LANG_DIR).forEach((f) => (ASSETS['raw/lang/' + f] = fs.readFileSync(path.join(LANG_DIR, f), 'latin1')))
 const ONLY = process.argv.slice(3)
 
 export const DEVICES = [
@@ -30,7 +34,7 @@ export const DEVICES = [
   { name: 'sq320x380', w: 320, h: 380, round: false, keys: 1 }
 ]
 // @zos/settings getLanguage() numbers
-const LANGS = { en: 2, sr: 24, es: 3, it: 10, de: 7, fr: 6, pt: 15 }
+const LANGS = { en: 2, sr: 24, es: 3, it: 10, de: 7, fr: 6, pt: 15, nl: 16, pl: 9, cs: 22, uk: 18, ru: 4, sv: 29, nb: 27, da: 28, fi: 26, ja: 11 }
 
 const KEY = { SELECT: 1, BACK: 2, UP: 3, DOWN: 4, HOME: 5, SHORTCUT: 6 }
 const EV = { CLICK: 1, LONG_PRESS: 2, PRESS: 4, RELEASE: 5 }
@@ -167,6 +171,7 @@ class Watch {
       scroll: 0,
       lang: LANGS[this.lang],
       uuid: 'SIMWATCH' + this.device.name.toUpperCase(),
+      assets: ASSETS,
       get bgPermission() {
         return self.bgPermission
       },
@@ -184,6 +189,8 @@ class Watch {
     if (!this.phoneOn) throw new Error('no phone')
     if (req.method === 'SYNC') return this.phoneCore.sync(req.params)
     if (req.method === 'RESTORE') return this.phoneCore.restore(req.params)
+    // KiezelPay as the phone would hear it: a payment code until this.paid
+    if (req.method === 'LICENCE') return Promise.resolve(this.paid ? { licensed: true, code: '' } : { licensed: false, code: '482913' })
     throw new Error('unknown ' + req.method)
   }
 
@@ -448,8 +455,10 @@ function setups() {
   ]
 }
 
+// the walk-through shows the full version; the free trial has a walk of its own (trialWalk)
 function seed(w, withHistory) {
   w.files['settings.json'] = JSON.stringify({ values: { setups: setups() }, stamps: {} })
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, licensed: true })
   if (!withHistory) return
   const list = setups()
   const by = (id) => list.filter((x) => x.id === id)[0]
@@ -463,7 +472,7 @@ function seed(w, withHistory) {
     S.playedMatch(by('bo5'), T0 - 22 * DAY, { want: 0, p: 0.5, seed: 3 })
   ]
   w.files['history.json'] = JSON.stringify(hist.sort((a, b) => b.start - a.start))
-  w.files['meta.json'] = JSON.stringify({ restoredAt: T0 - 30 * DAY, bgAsked: T0 - 30 * DAY })
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, restoredAt: T0 - 30 * DAY, bgAsked: T0 - 30 * DAY, licensed: true })
   w.bgPermission = true
   return hist
 }
@@ -562,6 +571,14 @@ async function walk(device, lang) {
   if (w.name !== 'match') throw new Error(w.where() + ' the start screen did not go back to the match')
   await playUntil(w, r, (x) => x.label && x.label.key === 'set_point')
   w.shot('Match, set point')
+  // the end of the set: the rest between sets counts down, then a vibration and the usual label (ROAST 16)
+  await playUntil(w, r, (x) => x.sets.length >= 1)
+  const restText = () => w.visible().filter((x) => /\d:\d\d$/.test(String(x.props.text || '')) && String(x.props.text).indexOf(tt('label.rest')) === 0)[0]
+  if (!restText()) throw new Error(w.where() + ' no rest countdown between sets')
+  await w.advance(30)
+  w.shot('Match, rest between sets')
+  await w.advance(95)
+  if (restText()) throw new Error(w.where() + ' the rest did not end')
   await playUntil(w, r, (x) => x.sets.length >= 1 && (x.games[0] + x.games[1] >= 3))
   w.shot('Match, second set')
   await w.tap(tt('match.menu'))
@@ -628,6 +645,9 @@ async function walk(device, lang) {
   await w.tap(tt('match.menu'))
   await w.tap(tt('menu.end'))
   await w.tap(tt('end.ok'))
+  // who won a match ended by hand (ROAST 17)
+  w.shot('Who won?')
+  await w.tap(tt('won.none'))
   if (w.name !== 'summary') throw new Error(w.where() + ' End match')
   w.shot('Summary, ended by hand')
   await w.advance(2)
@@ -648,9 +668,18 @@ async function walk(device, lang) {
   await startMatch(w, 'tt', 1, 0)
   await playUntil(w, r, (x) => x.server === 0)
   w.shot('Table tennis doubles')
+  // the end of the first game: change ends
+  await playUntil(w, r, (x) => x.changeEnds)
+  w.shot('Match, change ends')
+  // with the rest countdown after it ("CHANGE ENDS 1:00")
+  if (!w.visible().some((x) => String(x.props.text || '').indexOf(tt('label.change_ends')) === 0)) throw new Error(w.where() + ' no CHANGE ENDS')
   await w.tap(tt('match.menu'))
   await w.tap(tt('menu.end'))
   await w.tap(tt('end.ok'))
+  // a retirement: the opponents won
+  await w.tap(S.teamName(1, { opponent: '' }, true))
+  if (JSON.parse(w.files['history.json'])[0].winner !== 1) throw new Error(w.where() + ' the winner of a match ended by hand')
+  w.shot('Summary, opponents won by retirement')
   await w.advance(2)
   await w.tap(tt('sum.done'))
   w.shot('Start, table tennis doubles chosen')
@@ -679,7 +708,12 @@ async function walk(device, lang) {
   w.open('index')
   await w.tapImg('history.png')
   w.shot('History')
+  // the first row is Records (v2)
   await w.tapRow(0)
+  w.shot('Records')
+  if (!w.shows(tt('rec.longest'))) throw new Error(w.where() + ' no records')
+  await w.swipeBack()
+  await w.tapRow(1)
   w.shot('Match details')
   await w.tap(tt('detail.delete'))
   w.shot('Delete match?')
@@ -753,6 +787,156 @@ async function walk(device, lang) {
   if (w.allLog.indexOf('brightTime') < 0) throw new Error(w.where() + ' "Always on" did not keep the screen on')
   await playUntil(w, r, (x) => x.games[0] + x.games[1] >= 3)
   w.shot('Match, only who serves, no labels')
+  // "Points by tap" off: a tap on a half does nothing on watches with keys; a one-key watch keeps the taps
+  const set = JSON.parse(w.files['settings.json'])
+  set.values.tapPoints = false
+  set.stamps.tapPoints = w.now
+  w.files['settings.json'] = JSON.stringify(set)
+  w.open('match')
+  const before = S.view(w.match()).rallies
+  const top = w.visible().filter((x) => x.type === 'BUTTON' && x.props.y === 0)
+  if (K >= 2 && top.length) throw new Error(w.where() + ' taps still give points with "Keys only"')
+  if (K < 2 && !top.length) throw new Error(w.where() + ' a one-key watch lost its taps')
+  if (K >= 2) {
+    await w.key('SELECT')
+    if (S.view(w.match()).rallies !== before + 1) throw new Error(w.where() + ' the key no longer gives the point')
+  }
+  return w
+}
+
+// The free trial: the free matches line, the setups with the official rules and no names, Settings with
+// "Unlock RallyPal", UNLOCK after the third match, the unlock screen with its code, and the thank-you
+async function trialWalk(device, lang) {
+  S.setLang(lang)
+  const w = new Watch(device, T0, lang)
+  w.files['settings.json'] = JSON.stringify({ values: { setups: setups() }, stamps: {} })
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, restoredAt: T0 - DAY, bgAsked: T0 - DAY, trialIds: ['m1'] })
+  w.bgPermission = true
+  w.open('index')
+  if (!w.shows(tt('trial.left', { n: 2 }))) throw new Error(w.where() + ' no free matches line')
+  w.shot('Start, free trial')
+  await w.tapImg('caret.png')
+  w.shot('Match setups, free trial')
+  if (w.shows('Marko')) throw new Error(w.where() + ' names show in the trial')
+  await w.swipeBack()
+  await w.tapImg('settings.png')
+  w.shot('Settings, free trial')
+  await w.tap(tt('set.unlock'))
+  if (w.name !== 'unlock') throw new Error(w.where() + ' "Unlock RallyPal" did not open the unlock screen')
+  // the phone's answer with the code
+  await w.settle()
+  w.shot('Unlock, code')
+  if (!w.shows('482913')) throw new Error(w.where() + ' no payment code')
+  qrOnScreen(w, (c) => c === 'https://kzl.io/code')
+  await w.swipeBack()
+  if (w.name !== 'settings') throw new Error(w.where() + ' BACK from the unlock screen')
+  // the last free match: the summary says it was the last one
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, restoredAt: T0 - DAY, bgAsked: T0 - DAY, trialIds: ['m1', 'm2'] })
+  w.open('index')
+  await w.tap(tt('home.newMatch'))
+  await w.tap(tt('team.opponent'))
+  if (w.name !== 'match') throw new Error(w.where() + ' the trial match did not start')
+  await playUntil(w, S.rng(3), () => false)
+  if (w.name !== 'summary') throw new Error(w.where() + ' no summary after the trial match')
+  if (w.allLog.indexOf('toast: ' + tt('trial.lastMatch')) < 0) throw new Error(w.where() + ' no "last free match" message')
+  w.shot('Summary, last free match')
+  await w.advance(2)
+  await w.tap(tt('home.unlock'))
+  if (w.name !== 'unlock') throw new Error(w.where() + ' UNLOCK on the summary')
+  // the free matches are used up: UNLOCK in NEW MATCH's place, settings read-only
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, restoredAt: T0 - DAY, bgAsked: T0 - DAY, trialIds: ['m1', 'm2', 'm3'] })
+  w.open('index')
+  w.shot('Start, trial ended')
+  if (!w.shows(tt('home.unlock'))) throw new Error(w.where() + ' no UNLOCK after the trial')
+  await w.tap(tt('home.unlock'))
+  if (w.name !== 'unlock') throw new Error(w.where() + ' UNLOCK did not open the unlock screen')
+  await w.settle()
+  w.paid = true
+  await w.advance(9)
+  w.shot('Unlocked')
+  if (!w.shows(tt('unlock.done'))) throw new Error(w.where() + ' no thank-you after paying')
+  await w.advance(3)
+  if (w.name !== 'index' || w.shows(tt('home.unlock'))) throw new Error(w.where() + ' still locked after paying')
+  return w
+}
+
+// A match picked up at a score (ROAST 18): START FROM with − and +, back to "Who serves first?", the match
+async function fromWalk(device, lang) {
+  S.setLang(lang)
+  const w = new Watch(device, T0, lang)
+  seed(w, false)
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, licensed: true, restoredAt: T0 - DAY, bgAsked: T0 - DAY })
+  w.bgPermission = true
+  w.open('index')
+  await w.tap(tt('home.newMatch'))
+  await w.tap(tt('from.button'))
+  if (!w.shows(tt('from.title'))) throw new Error(w.where() + ' no START FROM')
+  const plus = () => w.visible().filter((x) => x.type === 'BUTTON' && x.props.text === '+').sort((a, b) => a.props.y - b.props.y || a.props.x - b.props.x)
+  // sets: you 1; games: you 3, opponent 2
+  await w.press(plus()[0], 'sets +')
+  for (let i = 0; i < 3; i++) await w.press(plus()[2], 'games +')
+  for (let i = 0; i < 2; i++) await w.press(plus()[3], 'games +')
+  w.shot('Start from a score')
+  await w.tap(tt('ok'))
+  w.shot('Who serves first?, from a score')
+  if (!w.shows(tt('from.line', { score: '1–0 · 3–2' }))) throw new Error(w.where() + ' the score above the question')
+  await w.tap('Marko')
+  const v = S.view(w.match())
+  if (v.won[0] !== 1 || v.games[0] !== 3 || v.games[1] !== 2 || v.server !== 1) throw new Error(w.where() + ' the match did not start from 1-0 3-2')
+  w.shot('Match from a score')
+  return w
+}
+
+// Serve statistics (ROAST 20): FAULT, 2ND SERVE, ACE and DOUBLE FAULT under the score in tennis
+async function serveWalk(device, lang) {
+  S.setLang(lang)
+  const w = new Watch(device, T0, lang)
+  seed(w, false)
+  const set = JSON.parse(w.files['settings.json'])
+  set.values.serveStats = true
+  w.files['settings.json'] = JSON.stringify(set)
+  w.files['meta.json'] = JSON.stringify({ onboarded: T0, licensed: true, restoredAt: T0 - DAY, bgAsked: T0 - DAY })
+  w.bgPermission = true
+  w.open('index')
+  await w.tap(tt('home.newMatch'))
+  await w.tap(tt('team.you'))
+  w.shot('Match, serve stats')
+  await w.tap(tt('serve.ace'))
+  await w.tap(tt('serve.fault'))
+  w.shot('Match, second serve')
+  await w.tap(tt('serve.df'))
+  await w.tap(tt('serve.fault'))
+  await w.tap(tt('serve.second'))
+  if (w.shows(tt('serve.second'))) throw new Error(w.where() + ' FAULT did not toggle back')
+  const sv = S.view(w.match()).stats.serve
+  if (!sv || sv.aces[0] !== 1 || sv.doubleFaults[0] !== 1) throw new Error(w.where() + ' serve stats ' + JSON.stringify(sv))
+  return w
+}
+
+// The setup in 3 steps on a new install (ROAST-v2 9): the sport, singles or doubles, how points are given
+async function obWalk(device, lang) {
+  S.setLang(lang)
+  const w = new Watch(device, T0, lang)
+  w.bgPermission = true
+  w.open('index')
+  if (!w.shows(tt('sport.badminton'))) throw new Error(w.where() + ' no setup in 3 steps on a new install')
+  w.shot('Setup step 1, sport')
+  await w.tap(tt('sport.badminton'))
+  w.shot('Setup step 2, players')
+  await w.tap(tt('setup.doubles'))
+  if (device.keys >= 2) {
+    w.shot('Setup step 3, points')
+    await w.tap(tt('opt.tapPoints.off'))
+  }
+  if (!w.shows(tt('home.newMatch'))) throw new Error(w.where() + ' not back on the start screen')
+  w.shot('Start after the setup')
+  const set = JSON.parse(w.files['settings.json'])
+  const badm = set.values.setups.filter((x) => x.sport === 'badminton')[0]
+  if (!badm.doubles) throw new Error(w.where() + ' doubles not saved')
+  if (device.keys >= 2 && set.values.tapPoints !== false) throw new Error(w.where() + ' keys only not saved')
+  // not again on the next start
+  w.open('index')
+  if (w.shows(tt('ob.skip'))) throw new Error(w.where() + ' the setup came again')
   return w
 }
 
@@ -768,6 +952,14 @@ async function main() {
       try {
         const w = await walk(d, lang)
         shots.push(...w.shots)
+        const tw = await trialWalk(d, lang)
+        shots.push(...tw.shots)
+        const fw = await fromWalk(d, lang)
+        shots.push(...fw.shots)
+        const sw = await serveWalk(d, lang)
+        shots.push(...sw.shots)
+        const ow = await obWalk(d, lang)
+        shots.push(...ow.shots)
       } catch (e) {
         failed++
         console.error(`${d.name} ${lang}: FAILED`, e.stack || e)

@@ -4,15 +4,24 @@
 // connections, whose keys never leave the phone, and About). Everything is saved at once, with no Save
 // button; the watch takes it on its next sync and the newer change wins (shared/settings.js).
 // Zepp has no separate screens here, so whatever opens, opens in place under what was tapped.
+// Until the app is unlocked a card at the top of Setups, Stats and Settings says how many free matches are
+// left and how to unlock (shared/licence.js): the trial plays the six setups with the official rules, in
+// singles or doubles; rule variants, own setups, names, Stats, Strava and Intervals.icu show a padlock.
+// After the trial every setting but the language is read-only; the history stays.
 
 import { SPORTS, OPTIONS, DOUBLES, defaultRules, sanitizeRules, sanitizeDoubles } from '../shared/rules'
 import { MAX_SETUPS, newSetupId, clone } from '../shared/schema'
 import { normalize, setValue } from '../shared/settings'
 import { setupTitle, sportName } from '../shared/setups'
+import { manualRecord } from '../shared/record'
 import { flowMarks } from '../shared/match'
 import { clock, hm, timeOfDay, dayLabel, prettyScore, percent, resultOf } from '../shared/format'
 import { VERSION, AUTHOR, AUTHOR_SITE, AUTHOR_URL, SUPPORT_EMAIL, feedbackMail } from '../shared/about'
-import { t, setLang, LANGS, LANG_NAMES } from '../shared/i18n'
+import '../shared/lang/all'
+import { t, setLang, isLang, LANG_NAMES } from '../shared/i18n'
+import { trialOf, canEdit, FREE_MATCHES, PRICE, PAY_URL, RESTORE_URL } from '../shared/licence'
+import { ZONE_COLORS, zonePercents, records, RECORDS } from '../shared/insights'
+import { recordLabel, recordValue, serveRows } from '../shared/stats'
 import { TEXT } from './text'
 import { MARKERS } from './markers'
 import { gettext } from 'i18n'
@@ -51,11 +60,13 @@ function p(key, params) {
 // 2 to 4 differently (key2), and 21, 31… as one
 function pn(key, n) {
   let form = n === 1 ? '1' : ''
-  if (code === 'sr') {
-    const d = n % 10
-    const h = n % 100
-    form = d === 1 && h !== 11 ? '1' : d >= 2 && d <= 4 && (h < 12 || h > 14) ? '2' : ''
-  }
+  const d = n % 10
+  const h = n % 100
+  // Serbian, Russian and Ukrainian: 21, 31… as one, 2 to 4 (22 to 24…) apart; Polish: only 1 as one, 2 to 4
+  // (22 to 24…) apart; Czech: 1, and 2 to 4
+  if (code === 'sr' || code === 'ru' || code === 'uk') form = d === 1 && h !== 11 ? '1' : d >= 2 && d <= 4 && (h < 12 || h > 14) ? '2' : ''
+  else if (code === 'pl') form = n === 1 ? '1' : d >= 2 && d <= 4 && (h < 12 || h > 14) ? '2' : ''
+  else if (code === 'cs') form = n === 1 ? '1' : n >= 2 && n <= 4 ? '2' : ''
   const own = form && (TEXT[code] || {})[key + form]
   return own ? own.replace(/\{n\}/g, String(n)) : p(key, { n })
 }
@@ -200,6 +211,39 @@ function marker(sport, size) {
   ])
 }
 
+// a setting that is part of the full version: its value in gray and a padlock, nothing to change
+function lockedLine(text, value) {
+  return block([row([label(text), txt(value === undefined ? '' : String(value), 14, GRAY, { flex: 'none' }), txt('🔒', 13, GRAY, { marginLeft: '8px', flex: 'none' })],
+    { justifyContent: 'space-between', minHeight: '36px' })])
+}
+
+// A sentence with {url} in it: the address is a link (a long press opens it on an iPhone)
+function linked(sentence, url, size, color) {
+  const style = { fontSize: `${size}px`, color, lineHeight: `${size + 6}px` }
+  const parts = String(sentence).split('{url}')
+  const out = []
+  parts.forEach((x, i) => {
+    if (x) out.push(Text({ style }, x))
+    if (i < parts.length - 1) out.push(Link({ source: `https://${url}` }, [Text({ style: { ...style, color: PURPLE, fontWeight: 'bold', textDecoration: 'underline' } }, url)]))
+  })
+  return View({}, out)
+}
+
+function hex(n) {
+  return '#' + ('000000' + n.toString(16)).slice(-6)
+}
+
+// Heart rate zones: one bar of five colors and the percent of each under it
+function zonesView(sec) {
+  const pct = zonePercents(sec)
+  return col([
+    row(sec.map((s, i) => (s ? View({ style: { flex: s, height: '12px', background: hex(ZONE_COLORS[i]), borderRadius: '3px', marginRight: '3px' } }, []) : null)),
+      { alignItems: 'stretch' }),
+    row(pct.map((x, i) => View({ style: { flex: 1, textAlign: 'center' } }, [txt(`${t('zone.n', { n: i + 1 })} ${x}%`, 11, sec[i] ? hex(ZONE_COLORS[i]) : GRAY,
+      { fontWeight: 'bold' })])), { marginTop: '6px' })
+  ])
+}
+
 function chip(symbol, symbolColor, text) {
   return row([
     symbol ? txt(symbol, 12, symbolColor, { marginRight: '4px' }) : null,
@@ -308,13 +352,42 @@ AppSettingsPage({
     // the Language setting, or on Auto the watch's language (the phone's until the watch has synced)
     const chosen = this.values().lang
     const auto = storage.getItem('watchLang') || phoneLang()
-    code = LANGS[chosen] ? chosen : LANGS[auto] ? auto : 'en'
+    code = isLang(chosen) ? chosen : isLang(auto) ? auto : 'en'
     setLang(code)
     const tab = storage.getItem('uiTab') || 'setups'
     const tabs = View({ style: { display: 'flex', flexDirection: 'row', background: '#e3e3e8', borderRadius: '20px', padding: '3px', margin: '4px 0 6px' } },
       ['setups', 'history', 'stats', 'settings'].map((k) => this.tabButton(k, tab)))
     const body = tab === 'history' ? this.history() : tab === 'stats' ? this.stats() : tab === 'settings' ? this.settings() : this.setups()
-    return View({ style: { padding: '12px 14px 40px', background: '#f2f2f7' } }, [tabs, ...body].filter(Boolean))
+    // the trial card heads Setups, Stats and Settings (History works the same in the trial)
+    return View({ style: { padding: '12px 14px 40px', background: '#f2f2f7' } }, [tabs, tab !== 'history' ? this.trialCard() : null, ...body].filter(Boolean))
+  },
+
+  // ---- trial -------------------------------------------------------------------------------------
+
+  // { licensed, used, code } as the side service last heard it from the watch and KiezelPay
+  trial() {
+    return trialOf(readJson(this.storage(), 'licence', {}))
+  },
+
+  trialCard() {
+    const tr = this.trial()
+    if (tr.licensed) return null
+    const code = (readJson(this.storage(), 'licence', {}) || {}).code
+    const step = (n, x) => row([txt(`${n}.`, 14, INK, { fontWeight: 'bold', width: '20px', minWidth: '20px' }),
+      typeof x === 'string' ? txt(x, 14, INK, { lineHeight: '20px', flex: 1 }) : View({ style: { flex: 1 } }, [x])],
+      { alignItems: 'flex-start', padding: '3px 0' })
+    return View({ style: { background: 'white', borderRadius: '14px', padding: '14px 16px 10px', margin: '6px 0 4px', border: `2px solid ${LIME}` } }, [
+      col([
+        txt(tr.locked ? p('pay.ended') : p('pay.left', { n: tr.left, total: FREE_MATCHES }), 17, INK, { fontWeight: 'bold', lineHeight: '22px' }),
+        txt(tr.locked ? p('pay.lockedBody') : p('pay.basics'), 13, GRAY, { lineHeight: '18px', marginTop: '4px' }),
+        txt(p('pay.offer', { price: PRICE }), 14, INK, { lineHeight: '20px', marginTop: '10px', marginBottom: '6px' })
+      ]),
+      step(1, p('pay.step1', { unlock: t('set.unlock') })),
+      step(2, linked(code ? p('pay.step2code', { code }) : p('pay.step2'), PAY_URL, 14, INK)),
+      step(3, p('pay.step3')),
+      View({ style: { marginTop: '6px' } }, [linked(p('pay.restore'), RESTORE_URL, 12, GRAY)]),
+      note(p('link.hold'))
+    ])
   },
 
   storage() {
@@ -354,8 +427,10 @@ AppSettingsPage({
   setups() {
     const list = this.values().setups
     const open = this.storage().getItem('uiSetup') || ''
-    const out = [header(p('setups.head')), View({ style: { padding: '0 6px 10px' } }, [txt(p('setups.note'), 13, GRAY, { lineHeight: '18px' })])]
+    const full = this.trial().licensed
+    const out = [header(p('setups.head')), View({ style: { padding: '0 6px 10px' } }, [txt(full ? p('setups.note') : p('pay.setups'), 13, GRAY, { lineHeight: '18px' })])]
     list.forEach((s, i) => out.push(this.setupCard(s, i, list, open === s.id)))
+    if (!full) return out
     if (list.length < MAX_SETUPS) out.push(button(p('setup.add'), () => this.addSetup(), 'dark'))
     else out.push(note(pn('setup.max', MAX_SETUPS)))
     return out
@@ -395,7 +470,9 @@ AppSettingsPage({
     this.ui('uiSetup', '')
   },
 
-  setupCard(s, i, list, isOpen) {
+  setupCard(s0, i, list, isOpen) {
+    // in the trial a setup plays the official rules without names: that is what it shows
+    const s = this.trial().licensed ? s0 : { ...s0, rules: defaultRules(s0.sport), name: '', opponent: '', partner: '' }
     const head = View({
       style: { display: 'flex', flexDirection: 'row', alignItems: 'center', padding: '13px 0' },
       onClick: () => {
@@ -411,7 +488,28 @@ AppSettingsPage({
       ], { flex: 1, minWidth: 0, marginLeft: '12px' }),
       txt(isOpen ? '▴' : '▾', 14, GRAY, { marginLeft: '10px', flex: 'none' })
     ])
-    return card([head, isOpen ? this.setupEditor(s, i, list) : null], isOpen ? { border: `2px solid ${LIME}` } : null)
+    return card([head, isOpen ? (this.trial().licensed ? this.setupEditor(s, i, list) : this.trialEditor(s)) : null],
+      isOpen ? { border: `2px solid ${LIME}` } : null)
+  },
+
+  // A setup in the trial: singles or doubles can be chosen (until the trial ends); the rules show the
+  // official ones with a padlock
+  trialEditor(s) {
+    const sport = s.sport
+    const doubles = sanitizeDoubles(sport, s.doubles)
+    const rules = defaultRules(sport)
+    const tr = this.trial()
+    const out = []
+    if (DOUBLES[sport].length > 1) {
+      const value = p(doubles ? 'setup.doubles' : 'setup.singles')
+      out.push(tr.locked
+        ? lockedLine(p('setup.players'), value)
+        : pills(p('setup.players'), DOUBLES[sport].map((d) => [d ? 'd' : 's', p(d ? 'setup.doubles' : 'setup.singles')]), doubles ? 'd' : 's',
+          (x) => this.changeSetup(s.id, { doubles: x === 'd' })))
+    }
+    ruleKeys(sport, rules).forEach((k) => out.push(lockedLine(ruleName(sport, k), optionName(sport, k, rules[k]))))
+    out.push(note(p('pay.setups')))
+    return col(out)
   },
 
   setupEditor(s, i, list) {
@@ -465,11 +563,12 @@ AppSettingsPage({
 
   history() {
     const list = this.matches()
-    if (!list.length) return [header(t('history.title')), card([note(p('hist.empty'))])]
+    const add = this.addCard()
+    if (!list.length) return [add, header(t('history.title')), card([note(p('hist.empty'))])]
     const storage = this.storage()
     const shown = Number(storage.getItem('uiHistoryCount') || HISTORY_PAGE)
     const open = storage.getItem('uiMatch') || ''
-    const out = []
+    const out = [add]
     let month = -1
     let items = []
     const flush = () => {
@@ -489,11 +588,79 @@ AppSettingsPage({
     return out
   },
 
+  // ---- a match added by hand (ROAST-v2 item 10, full version) -------------------------------------------
+
+  addDraft() {
+    const d = readJson(this.storage(), 'uiAdd', null)
+    return d && typeof d === 'object' ? d : null
+  },
+
+  setDraft(change) {
+    this.ui('uiAdd', JSON.stringify({ ...(this.addDraft() || {}), ...change }))
+  },
+
+  addCard() {
+    if (!this.trial().licensed) return card([lockedLine(p('add.button'), p('pay.full'))], { marginTop: '6px' })
+    const d = this.addDraft()
+    if (!d) {
+      const first = this.values().setups[0]
+      return button(p('add.button'), () => this.ui('uiAdd', JSON.stringify({ setup: first.id, day: 0, time: '18:00', dur: '60', result: 'won',
+        score: '', opponent: first.opponent || '' })), 'dark')
+    }
+    const setups = this.values().setups
+    const setup = setups.filter((s) => s.id === d.setup)[0] || setups[0]
+    const now = Date.now()
+    const days = [0, 1, 2, 3, 4, 5, 6].map((n) => [n, n === 0 ? t('day.today') : n === 1 ? t('day.yesterday') : dayLabel(now - n * 86400000, now)])
+    const items = [
+      View({ style: { padding: '12px 0 4px' } }, [txt(p('add.title'), 11, GRAY, { fontWeight: 'bold', letterSpacing: '0.5px' })]),
+      pills(p('add.setup'), setups.map((s) => [s.id, setupTitle(s)]), setup.id, (x) => {
+        const s = setups.filter((y) => y.id === x)[0]
+        this.setDraft({ setup: x, opponent: (s && s.opponent) || '' })
+      }),
+      pills(p('add.day'), days, d.day, (x) => this.setDraft({ day: Number(x) })),
+      input(p('add.time'), d.time, p('add.timeHint'), (x) => this.setDraft({ time: x })),
+      input(p('add.dur'), d.dur, '60', (x) => this.setDraft({ dur: x })),
+      pills(p('add.result'), [['won', p('add.won')], ['lost', p('add.lost')], ['none', p('add.none')]], d.result, (x) => this.setDraft({ result: x })),
+      input(p('add.score'), d.score, p('add.scoreHint'), (x) => this.setDraft({ score: x })),
+      input(p(setup.doubles ? 'setup.opponents' : 'setup.opponent'), d.opponent, p(setup.doubles ? 'setup.opponentsHint' : 'setup.opponentHint'),
+        (x) => this.setDraft({ opponent: x })),
+      d.bad ? note(p('add.bad'), RED) : null,
+      button(p('add.save'), () => this.saveAdded(setup)),
+      View({ style: { marginTop: '-6px' } }, [button(p('add.cancel'), () => this.ui('uiAdd', ''), 'soft')]),
+      note(p('add.note'))
+    ]
+    return card(items, { border: `2px solid ${LIME}`, marginTop: '6px' })
+  },
+
+  saveAdded(setup) {
+    const d = this.addDraft() || {}
+    const tm = /^(\d{1,2})[:.](\d{2})$/.exec(String(d.time || '').trim())
+    const dur = Math.round(Number(d.dur))
+    const day = new Date()
+    day.setHours(0, 0, 0, 0)
+    day.setDate(day.getDate() - (Number(d.day) || 0))
+    const ok = tm && Number(tm[1]) < 24 && Number(tm[2]) < 60 && dur >= 1 && dur <= 600
+    const start = ok ? day.getTime() + (Number(tm[1]) * 60 + Number(tm[2])) * 60000 : 0
+    const list = this.matches()
+    let id = 'h' + start
+    while (list.some((r) => r.id === id)) id = 'h' + (Number(id.slice(1)) + 1000)
+    const rec = ok ? manualRecord({ id, start, dur: dur * 60, setup, title: setupTitle(setup), result: d.result, score: d.score, opponent: d.opponent }) : null
+    if (!rec) return this.setDraft({ bad: true })
+    const storage = this.storage()
+    storage.setItem('history', JSON.stringify(list.concat([rec]).sort((a, b) => b.start - a.start)))
+    storage.setItem('phoneAdds', JSON.stringify(readJson(storage, 'phoneAdds', []).concat([id])))
+    this.ui('uiAdd', '')
+    this.ui('cmd', JSON.stringify({ do: 'added', id, at: Date.now() }))
+  },
+
   monthHeader(list, at) {
     const inMonth = list.filter((x) => monthKey(x.start) === monthKey(at))
     const won = inMonth.filter((x) => resultOf(x) === 'won').length
     const d = new Date(at)
-    const name = upperFirst(p('months')[d.getMonth()]) + (d.getFullYear() === new Date().getFullYear() ? '' : ` ${d.getFullYear()}`)
+    const month = upperFirst(p('months')[d.getMonth()])
+    const thisYear = d.getFullYear() === new Date().getFullYear()
+    // Japanese puts the year first: 2025年3月
+    const name = thisYear ? month : code === 'ja' ? `${d.getFullYear()}年${month}` : `${month} ${d.getFullYear()}`
     return row([
       txt(name, 18, INK, { fontWeight: 'bold' }),
       txt(inMonth.length === 1 ? t('history.one', { w: won }) : t('history.count', { n: inMonth.length, w: won }), 13, GRAY, { marginLeft: '10px' })
@@ -542,6 +709,8 @@ AppSettingsPage({
     const out = []
     if (r.curve && r.curve.length > 2) out.push(this.hrChart(r))
     if (r.ev && r.ev.length) out.push(this.flowChart(r))
+    // heart rate zones (v2), saved by the watch with the match
+    if (r.zones && r.zones.sec && r.zones.sec.some((x) => x > 0)) out.push(panel(p('hist.zones'), `max ${r.zones.max}`, [zonesView(r.zones.sec)]))
     out.push(this.statRows(r))
     out.push(this.matchNames(r))
     const asking = this.storage().getItem('uiDeleteMatch') === r.id
@@ -630,6 +799,7 @@ AppSettingsPage({
     if (s.breakPoints) rows.push([t('stat.breaks'), p('st.of', { a: s.breaks[0], b: s.breakPoints[0] })])
     if (s.streak) rows.push([t('stat.streak'), s.streak[0] === 1 ? t('stat.streakOne') : t('stat.streakValue', { n: s.streak[0] })])
     if (s.tiebreaks && s.tiebreaks[0] + s.tiebreaks[1]) rows.push([p('st.tiebreaks'), p('st.of', { a: s.tiebreaks[0], b: s.tiebreaks[0] + s.tiebreaks[1] })])
+    serveRows(r).forEach((x) => rows.push(x))
     return col([
       View({ style: { padding: '8px 0 4px' } }, [txt(p('hist.stats'), 11, GRAY, { fontWeight: 'bold', letterSpacing: '0.5px' })]),
       ...rows.map((x) => row([txt(x[0], 14, DARK, { flex: 1 }), txt(x[1], 14, INK, { fontWeight: 'bold', textAlign: 'right' })],
@@ -668,6 +838,7 @@ AppSettingsPage({
     const storage = this.storage()
     if (storage.getItem('uiDeleteMatch') !== id) return this.ui('uiDeleteMatch', id)
     storage.setItem('history', JSON.stringify(this.matches().filter((r) => r.id !== id)))
+    storage.setItem('phoneAdds', JSON.stringify(readJson(storage, 'phoneAdds', []).filter((x) => x !== id)))
     this.editMatch(id, { op: 'delete' })
     this.ui('uiDeleteMatch', '')
     this.ui('uiMatch', '')
@@ -676,6 +847,7 @@ AppSettingsPage({
   // ---- Stats -------------------------------------------------------------------------------------
 
   stats() {
+    if (!this.trial().licensed) return [card([note(p('pay.stats'))])]
     const storage = this.storage()
     const range = storage.getItem('uiRange') || 'all'
     const now = new Date()
@@ -690,7 +862,22 @@ AppSettingsPage({
       ['month', 'year', 'all'].map((k) => pill(p('f.' + k), k === range, () => this.ui('uiRange', k))))
     if (!all.length) return [filter, card([note(p('hist.empty'))])]
     if (!list.length) return [filter, card([note(p('st.empty'))])]
-    return [filter, header(p('st.bySport')), ...this.bySport(list), header(p('st.byOpp')), this.byOpponent(list), header(p('st.form')), this.form(list)]
+    return [filter, header(p('st.bySport')), ...this.bySport(list), header(p('st.byOpp')), this.byOpponent(list), header(p('st.form')), this.form(list),
+      header(p('st.records')), this.recordsCard(list)]
+  },
+
+  // Records (v2, as SaunaPal): the longest match, the longest run of points, the most wins in a row and the
+  // most matches in a week, with the day each was set
+  recordsCard(list) {
+    const rec = records(list)
+    return card(RECORDS.map((k) => {
+      const r = rec[k]
+      return row([
+        txt(recordLabel(k), 14, DARK, { flex: 1 }),
+        r ? txt(k === 'winRun' ? '' : dayLabel(r.at, Date.now()), 12, GRAY, { marginRight: '10px' }) : null,
+        txt(r ? recordValue(k, r.value) : '–', 15, INK, { fontWeight: 'bold' })
+      ], { padding: '10px 0', borderTop: `1px solid ${LINE}`, marginTop: '-1px' })
+    }))
   },
 
   bySport(list) {
@@ -818,28 +1005,45 @@ AppSettingsPage({
   settings() {
     const v = this.values()
     const storage = this.storage()
+    const tr = this.trial()
+    const onOff = (x) => (x ? t('on') : t('off'))
+    // a setting that can't be changed now shows its value with a padlock
+    const sw = (key, sub) => (canEdit(key, tr) ? toggle(t('set.' + key), v[key], (x) => this.set(key, x), sub) : lockedLine(t('set.' + key), onOff(v[key])))
+    const choose = (key, opts, sub) => (canEdit(key, tr)
+      ? pills(t('set.' + key), opts.map((x) => [x, t(`opt.${key}.${x}`)]), v[key], (x) => this.set(key, x), sub)
+      : lockedLine(t('set.' + key), t(`opt.${key}.${v[key]}`)))
     return [
       this.languageCard(v),
       header(p('h.vibration')),
       card([
         View({ style: { padding: '10px 0 2px' } }, [txt(p('vibe.note'), 13, GRAY, { lineHeight: '18px' })]),
-        toggle(t('set.vibePoint'), v.vibePoint, (x) => this.set('vibePoint', x)),
-        toggle(t('set.vibeGame'), v.vibeGame, (x) => this.set('vibeGame', x)),
-        toggle(t('set.vibeSet'), v.vibeSet, (x) => this.set('vibeSet', x)),
-        toggle(t('set.vibeMatch'), v.vibeMatch, (x) => this.set('vibeMatch', x))
+        sw('vibePoint'),
+        sw('vibeGame'),
+        sw('vibeSet'),
+        sw('vibeMatch')
       ]),
       header(p('h.screen')),
       card([
-        pills(t('set.serveDisplay'), ['full', 'team'].map((x) => [x, t('opt.serveDisplay.' + x)]), v.serveDisplay, (x) => this.set('serveDisplay', x)),
-        toggle(t('set.labels'), v.labels, (x) => this.set('labels', x), p('labels.sub')),
-        pills(t('set.screen'), ['wrist', 'always'].map((x) => [x, t('opt.screen.' + x)]), v.screen, (x) => this.set('screen', x), p('screen.note'))
+        choose('serveDisplay', ['full', 'team']),
+        sw('labels', p('labels.sub')),
+        sw('changeEnds', p('ends.sub')),
+        sw('restTimer', p('rest.sub')),
+        sw('serveStats', p('serveStats.sub')),
+        sw('tapPoints', p('tap.sub')),
+        choose('screen', ['wrist', 'always'], p('screen.note'))
       ]),
+      header(p('h.zones')),
+      card(tr.licensed
+        ? [input(p('zones.max'), v.hrMax ? String(v.hrMax) : '', p('zones.maxHint'), (x) => this.set('hrMax', Number(x) || 0)), note(p('zones.note'))]
+        : [lockedLine(p('zones.max'), p('pay.full'))]),
       header(p('h.names')),
-      card([input(p('myName'), v.myName, p('myName.hint', { you: t('team.you') }), (x) => this.set('myName', x))]),
+      card([tr.licensed
+        ? input(p('myName'), v.myName, p('myName.hint', { you: t('team.you') }), (x) => this.set('myName', x))
+        : lockedLine(p('myName'), p('pay.full'))]),
       header(p('h.strava')),
-      card(this.strava(storage)),
+      card(tr.licensed ? this.strava(storage) : [note(p('pay.strava'))]),
       header(p('h.ivl')),
-      card(this.intervals(storage)),
+      card(tr.licensed ? this.intervals(storage) : [note(p('pay.ivl'))]),
       header(p('h.feedback')),
       card(this.feedback()),
       header(p('h.about')),
@@ -1018,7 +1222,7 @@ AppSettingsPage({
     const last = Number(storage.getItem('lastSync') || 0)
     const small = { fontSize: '13px', color: GRAY, lineHeight: '18px' }
     return [
-      View({ style: { padding: '12px 0 4px' } }, [txt(p('about.version', { v: VERSION }), 15, INK, { fontWeight: 'bold' })]),
+      View({ style: { padding: '12px 0 4px' } }, [txt(p(this.trial().licensed ? 'about.versionFull' : 'about.version', { v: VERSION }), 15, INK, { fontWeight: 'bold' })]),
       note(last ? p('about.synced', { when: `${dayLabel(last, Date.now())} ${timeOfDay(last)}` }) : p('about.notSynced')),
       View({ style: { padding: '0 0 12px' } }, [
         Text({ style: small }, `${t('about.by', { name: AUTHOR })} (`),
